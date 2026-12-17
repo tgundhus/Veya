@@ -1,4 +1,5 @@
 using Veya.Tokenization;
+using System.Runtime.CompilerServices;
 
 namespace Veya;
 
@@ -105,12 +106,55 @@ public static class SequenceBuilder
         ArgumentNullException.ThrowIfNull(tokenizer);
         ArgumentNullException.ThrowIfNull(question);
 
+        var head = BuildHead(tokenizer, question, maxLen, headMaxLen);
+        var stateIds = tokenizer.Encode(Scrub(PythonJson.State(state), tokenizer.MaskToken));
+        return (AppendState(head.Ids, stateIds, tokenizer.SepId, maxLen, truncateLeft), head.Markers);
+    }
+
+    // Each engine owns one builder and uses it under its tokenizer lock. Weak keys let
+    // one-off questions (e.g. a list of visible controls) die with the caller's question.
+    internal sealed class BatchBuilder(IVeyaTokenizer tokenizer, int maxLen, int headMaxLen)
+    {
+        private readonly ConditionalWeakTable<Question, Head> _heads = new();
+
+        internal List<SequenceItem> Build(object? state, QuestionSet questions)
+        {
+            var items = new List<SequenceItem>(questions.Count);
+            // State is shared only across the rows of this prediction. Each head has its
+            // own remaining budget and therefore takes its own slice of these tokens.
+            var truncateLeft = PythonJson.IsListState(state);
+            var stateIds = tokenizer.Encode(Scrub(PythonJson.State(state), tokenizer.MaskToken));
+            foreach (var (id, question) in questions)
+            {
+                var head = BuildHead(tokenizer, question, maxLen, headMaxLen, _heads);
+                if (head.Markers.Length != head.Options.Count)
+                    throw new ArgumentException(
+                        $"question '{id}': only {head.Markers.Length} of its {head.Options.Count} "
+                        + $"option markers fit in max_len={maxLen} with head_max_len={headMaxLen} "
+                        + "spent on the question; lower head_max_len, raise max_len, or use fewer options", nameof(questions));
+
+                var seq = AppendState(head.Ids, stateIds, tokenizer.SepId, maxLen, truncateLeft);
+                items.Add(new SequenceItem(seq, head.Markers, question.Type));
+            }
+            return items;
+        }
+    }
+
+    private sealed record Head(string Instructions, IReadOnlyList<string> Options, int[] Ids, int[] Markers);
+
+    private static Head BuildHead(IVeyaTokenizer tokenizer, Question question, int maxLen, int headMaxLen,
+        ConditionalWeakTable<Question, Head>? cache = null)
+    {
         var mask = tokenizer.MaskToken;
         var options = RenderOptions(question);
-
         // A literal mask token anywhere in user input would forge a marker the scorer then reads,
         // so every fragment has it replaced with a space before encoding.
         var instructions = Scrub(RenderInstructions(question), mask);
+        // Structured instructions and criteria can change even when the Question is reused.
+        if (cache is not null && cache.TryGetValue(question, out var cached)
+            && cached.Instructions == instructions && cached.Options.SequenceEqual(options))
+            return cached;
+
         var headIds = tokenizer.Encode($"{TypeName(question.Type)} question: {instructions}").ToList();
 
         var optionIds = new List<List<int>>(options.Count);
@@ -148,28 +192,26 @@ public static class SequenceBuilder
         }
         ids.Add(tokenizer.SepId);
 
-        var room = Math.Max(0, maxLen - ids.Count - 1);
-        var stateIds = tokenizer.Encode(Scrub(PythonJson.State(state), mask));
-        ids.AddRange(SliceState(stateIds, room, truncateLeft));
-        ids.Add(tokenizer.SepId);
-
         if (ids.Count > maxLen) ids = ids[..maxLen];
         markers.RemoveAll(m => m >= maxLen);
-        return (ids.ToArray(), markers.ToArray());
+        var head = new Head(instructions, options, ids.ToArray(), markers.ToArray());
+        cache?.AddOrUpdate(question, head);
+        return head;
     }
 
     private static string Scrub(string text, string maskToken) =>
         text.Replace(maskToken, " ", StringComparison.Ordinal);
 
-    private static IEnumerable<int> SliceState(int[] stateIds, int room, bool truncateLeft)
+    private static int[] AppendState(int[] head, int[] stateIds, int sepId, int maxLen, bool truncateLeft)
     {
-        if (!truncateLeft) return stateIds.Take(room);
-        // Matches 0.3.21's `state_ids[max(0, len(state_ids) - room):]`. 0.3.6 wrote `st[-room:]`,
-        // which for room == 0 is Python's `st[0:]` and so kept the whole state instead of none of
-        // it; `Skip(Math.Max(0, len - room))` has no such quirk and correctly returns empty when
-        // room == 0. `Agent._encode_state` sets `truncate_left = isinstance(state, list)`, so this
-        // path is reachable whenever a caller's state is a list of conversation turns.
-        return stateIds.Skip(Math.Max(0, stateIds.Length - room));
+        if (head.Length == maxLen) return head;
+        var take = Math.Min(stateIds.Length, maxLen - head.Length - 1);
+        var ids = new int[head.Length + take + 1];
+        head.CopyTo(ids, 0);
+        // Conversation lists keep the newest tokens, including the zero-room case.
+        stateIds.AsSpan(truncateLeft ? stateIds.Length - take : 0, take).CopyTo(ids.AsSpan(head.Length));
+        ids[^1] = sepId;
+        return ids;
     }
 
     /// <summary>Python's <c>//</c>, which floors rather than truncating toward zero.</summary>

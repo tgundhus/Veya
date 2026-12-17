@@ -9,6 +9,63 @@ public sealed class SequenceBuilderTests
     private readonly StubTokenizer _tok = new();
 
     [Fact]
+    public void ReusesQuestionTokensButEncodesEachNewStateOnceForTheBatch()
+    {
+        var builder = new SequenceBuilder.BatchBuilder(_tok, 48, 32);
+        var questions = new QuestionSet
+        {
+            ["short"] = Question.Choice("pick one", "left", "right"),
+            ["long"] = Question.Noul("is the section already visible on screen"),
+        };
+        builder.Build("previous", questions);
+        var before = _tok.EncodeCalls;
+        var turns = Enumerable.Range(0, 80).Select(i => $"turn{i}").ToList();
+        var rows = builder.Build(turns, questions);
+
+        Assert.Equal(before + 1, _tok.EncodeCalls);
+        for (var i = 0; i < questions.Count; i++)
+        {
+            var q = questions[questions.Ids[i]];
+            var expected = SequenceBuilder.Build(new StubTokenizer(), turns, q, 48, 32, truncateLeft: true);
+            Assert.Equal(expected.Ids, rows[i].Ids);
+            Assert.Equal(expected.Markers, rows[i].Markers);
+            Assert.Equal(q.Type, rows[i].Type);
+        }
+    }
+
+    [Fact]
+    public void RebuildsTheHeadWhenStructuredInstructionsOrCriteriaChange()
+    {
+        var builder = new SequenceBuilder.BatchBuilder(_tok, 64, 32);
+        var instructions = new List<string> { "pick" };
+        var criterion = new List<string> { "left" };
+        var question = Question.Choice(instructions, ("a", criterion), ("b", null));
+        var questions = new QuestionSet { ["q"] = question };
+        builder.Build("state", questions);
+        instructions.Add("carefully");
+        CheckFresh();
+        criterion.Add("or right");
+        CheckFresh();
+
+        void CheckFresh()
+        {
+            var row = Assert.Single(builder.Build("state", questions));
+            var expected = SequenceBuilder.Build(new StubTokenizer(), "state", question, 64, 32);
+            Assert.Equal(expected.Ids, row.Ids);
+            Assert.Equal(expected.Markers, row.Markers);
+        }
+    }
+
+    [Fact]
+    public void RepeatedOversizedQuestionsStillRejectMissingMarkers()
+    {
+        var builder = new SequenceBuilder.BatchBuilder(_tok, 10, 32);
+        var questions = new QuestionSet { ["q"] = Question.Choice("pick", "a", "b", "c", "d") };
+        for (var i = 0; i < 2; i++)
+            Assert.Throws<ArgumentException>("questions", () => builder.Build("state", questions));
+    }
+
+    [Fact]
     public void LaysOutClsHeadSepOptionsSepStateSep()
     {
         var q = Question.Choice("pick one", ("a", null), ("b", null));

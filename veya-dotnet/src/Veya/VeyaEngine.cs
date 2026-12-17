@@ -37,6 +37,7 @@ public sealed class VeyaEngine : IDisposable, IVeyaPredictor
     private readonly InferenceSession? _encoderSession;
     private readonly InferenceSession? _headSession;
     private readonly IVeyaTokenizer _tokenizer;
+    private readonly SequenceBuilder.BatchBuilder _batchBuilder;
     private readonly bool _ownsTokenizer;
     private readonly Lock _tokenizerGate = new();
     // 0 = live, 1 = disposed; int so Interlocked.Exchange can operate on it.
@@ -50,6 +51,7 @@ public sealed class VeyaEngine : IDisposable, IVeyaPredictor
         _encoderSession = encoderSession;
         _headSession = headSession;
         _tokenizer = tokenizer;
+        _batchBuilder = new SequenceBuilder.BatchBuilder(tokenizer, config.MaxLen, config.HeadMaxLen);
         _ownsTokenizer = ownsTokenizer;
         Config = config;
         Artifacts = artifacts;
@@ -160,6 +162,9 @@ public sealed class VeyaEngine : IDisposable, IVeyaPredictor
             switch (options.ExecutionProvider)
             {
                 case VeyaExecutionProvider.Cpu:
+                    // Stop idle workers as soon as the last concurrent Run returns. Keep
+                    // spinning within Run so adjacent operators can still share hot workers.
+                    so.AddSessionConfigEntry("session.force_spinning_stop", "1");
                     break;
                 case VeyaExecutionProvider.Cuda:
                     so.AppendExecutionProvider_CUDA();
@@ -197,35 +202,14 @@ public sealed class VeyaEngine : IDisposable, IVeyaPredictor
         if (questions.Count == 0) throw new ArgumentException("no questions to answer", nameof(questions));
 
         var ids = questions.Ids;
-        var items = new List<SequenceItem>(questions.Count);
-
-        // A chronological conversation list is serialized newest-last, so right-truncation
-        // (the default) would silently drop the newest turn. Matches Agent._encode_state's
-        // `truncate_left = isinstance(state, list)`: only a list-shaped state truncates from the
-        // left; string and dict states keep the existing right-truncation.
-        var truncateLeft = PythonJson.IsListState(state);
+        List<SequenceItem> items;
 
         // The tokenizer wraps a native handle whose thread safety is not documented, so
         // tokenization is serialized. Inference is not: it is the expensive part and
         // InferenceSession.Run is thread-safe.
         lock (_tokenizerGate)
         {
-            foreach (var id in ids)
-            {
-                var question = questions[id];
-                var (seq, markers) = SequenceBuilder.Build(
-                    _tokenizer, state, question, Config.MaxLen, Config.HeadMaxLen, truncateLeft);
-
-                // A marker dropped for landing past max_len means an option is not in the sequence
-                // at all, so its logit would score whatever token happens to sit at position 0.
-                if (markers.Length != SequenceBuilder.RenderOptions(question).Count)
-                    throw new ArgumentException(
-                        $"question '{id}': only {markers.Length} of its {SequenceBuilder.RenderOptions(question).Count} "
-                        + $"option markers fit in max_len={Config.MaxLen} with head_max_len={Config.HeadMaxLen} "
-                        + "spent on the question; lower head_max_len, raise max_len, or use fewer options", nameof(questions));
-
-                items.Add(new SequenceItem(seq, markers, question.Type));
-            }
+            items = _batchBuilder.Build(state, questions);
         }
 
         var batch = Collator.Collate(items, _tokenizer.PadId);
