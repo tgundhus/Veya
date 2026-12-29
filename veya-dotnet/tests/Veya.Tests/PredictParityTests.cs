@@ -215,6 +215,50 @@ public sealed class PredictParityTests(AllEnginesFixture fixture)
         }
     }
 
+    /// <summary>
+    /// Every success case paired with the case recorded after it, whose questions were written for
+    /// a different state: the unrelated questions that get added to the first case's call.
+    /// </summary>
+    public static IEnumerable<object[]> CasesWithUnrelatedQuestions() =>
+        from c in TestArtifacts.ParityCheckpoints
+        where GoldenData.For(c).Available
+        let cases = GoldenData.For(c).Index.Where(i => i.Kind is null && !i.ExpectsError).ToList()
+        from n in Enumerable.Range(0, cases.Count)
+        select new object[] { c, cases[n], cases[(n + 1) % cases.Count] };
+
+    [Theory]
+    [MemberData(nameof(CasesWithUnrelatedQuestions))]
+    public void AnswersAQuestionTheSameWayWhateverElseIsAsked(
+        VeyaCheckpoint checkpoint, GoldenCaseInfo info, GoldenCaseInfo unrelated)
+    {
+        // An answer has to depend on its own question and the state, not on what else is in the
+        // call: otherwise a threshold tuned with one question set is wrong for the next. Each
+        // question is answered alone, with the rest of its case, and with another case's questions
+        // added, and all three have to agree. An fp32 graph does this by construction; an INT8 graph
+        // only does because the engine runs it one question per call (see DynamicQuantization).
+        var engine = fixture.Require(checkpoint);
+        var golden = GoldenData.For(checkpoint);
+        using var doc = golden.Load(info);
+        using var unrelatedDoc = golden.Load(unrelated);
+
+        var state = GoldenData.ToClr(doc.RootElement.GetProperty("state"));
+        var own   = GoldenData.BuildQuestions(doc.RootElement.GetProperty("questions"));
+        var widened = new QuestionSet();
+        foreach (var (id, question) in own) widened[id] = question;
+        foreach (var (id, question) in GoldenData.BuildQuestions(unrelatedDoc.RootElement.GetProperty("questions")))
+            widened["unrelated:" + id] = question;
+
+        var together = engine.Predict(state, own);
+        var wide     = engine.Predict(state, widened);
+
+        foreach (var id in own.Ids)
+        {
+            var alone = engine.Predict(state, new QuestionSet { [id] = own[id] })[id];
+            AssertSameAnswer(alone, together[id], $"{info.Name}/{id} with the rest of its case");
+            AssertSameAnswer(alone, wide[id], $"{info.Name}/{id} with the questions of '{unrelated.Name}' added");
+        }
+    }
+
     [Fact]
     public void IsSafeToCallFromSeveralThreadsAtOnce()
     {
@@ -271,6 +315,42 @@ public sealed class PredictParityTests(AllEnginesFixture fixture)
 
         AssertClose(want.GetProperty("score").GetDouble(), got.Score, ScoreTolerance, $"{where}.score");
     }
+
+    /// <summary>One question's answer from two differently composed calls on the same engine.</summary>
+    private static void AssertSameAnswer(Answer alone, Answer shared, string where)
+    {
+        AssertUnmoved(alone.Confidence, shared.Confidence, ProbTolerance, $"{where}: confidence");
+        AssertUnmoved(alone.AnswerConfidence, shared.AnswerConfidence, ProbTolerance, $"{where}: answer_confidence");
+        AssertUnmoved(alone.Action.ActProbability, shared.Action.ActProbability, ProbTolerance,
+                      $"{where}: act_probability");
+
+        switch (alone.Type)
+        {
+            case QuestionType.Choice:
+                foreach (var (label, p) in alone.AsChoice().Probabilities)
+                    AssertUnmoved(p, shared.AsChoice()[label], ProbTolerance, $"{where}: p({label})");
+                // After the distribution, as in AssertChoice: with every probability in place the
+                // choice can only differ on a tie inside the tolerance.
+                Assert.Equal(alone.AsChoice().Choice, shared.AsChoice().Choice);
+                break;
+            case QuestionType.Score:
+                for (var i = 0; i < alone.AsScore().Probabilities.Count; i++)
+                    AssertUnmoved(alone.AsScore().Probabilities[i], shared.AsScore().Probabilities[i],
+                                  ProbTolerance, $"{where}: p(level {i})");
+                AssertUnmoved(alone.AsScore().Score, shared.AsScore().Score, ScoreTolerance, $"{where}: score");
+                break;
+            case QuestionType.Noul:
+                AssertUnmoved(alone.AsNoul().Probability, shared.AsNoul().Probability, ProbTolerance,
+                              $"{where}: noul");
+                break;
+            default:
+                throw new InvalidOperationException($"{where}: unexpected type {alone.Type}");
+        }
+    }
+
+    private static void AssertUnmoved(double alone, double shared, double tolerance, string what) =>
+        Assert.True(Math.Abs(alone - shared) <= tolerance,
+            $"{what} is {alone} asked alone and {shared} in the shared call (tolerance {tolerance})");
 
     private static void AssertClose(double expected, double actual, double tolerance, string what) =>
         Assert.True(Math.Abs(expected - actual) <= tolerance,

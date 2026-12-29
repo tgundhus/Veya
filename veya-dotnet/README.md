@@ -372,6 +372,13 @@ All checkpoints ship with **no fitted temperatures**, and temperatures outside `
 clamped (see `VeyaConfig.ClampedTemperatures`). Fit temperatures on your own held-out data before
 relying on raw probabilities for high-stakes thresholds.
 
+An answer depends on its own question and the state, not on which other questions share the
+`Predict` call, so a threshold tuned on one `QuestionSet` holds when you add or remove questions.
+An INT8 export (`scripts/export_onnx.py --quantize`) gets this by running one inference call per
+question; see [Performance](#performance). INT8 is still different arithmetic from fp32, and a
+threshold tuned on one does not carry over to the other: for the quickstart email, the English
+checkpoint gives `needs_human` a probability of 0.46 in fp32 and 0.28 in INT8.
+
 ---
 
 ## Built-in presets
@@ -518,7 +525,7 @@ Python's `veya.Agent`.
 |---|---|
 | `static VeyaEngine Create(VeyaOptions? options = null)` | Finds the artifacts (see [resolution order](https://github.com/tgundhus/Veya/blob/main/veya-dotnet/MODELS.md#5-where-the-engine-looks)), loads the config, and builds the ONNX session and tokenizer. May download if `AllowDownload` is set. |
 | `static VeyaEngine FromDirectory(string directory)` | Shorthand for `Create(new VeyaOptions { ModelDirectory = directory })`. |
-| `VeyaResult Predict(object? state, QuestionSet questions)` | Answers every question about `state` in a single batched inference call. See [Supplying state](#supplying-state). |
+| `VeyaResult Predict(object? state, QuestionSet questions)` | Answers every question about `state` in a single batched inference call (one call per question for an INT8 export, see [Performance](#performance)). See [Supplying state](#supplying-state). |
 | `VeyaConfig Config { get; }` | The loaded checkpoint's `rl_agent_config.json`. |
 | `ModelArtifacts Artifacts { get; }` | The paths the artifacts were loaded from. |
 | `void Dispose()` | Releases the session and tokenizer. Safe to call more than once. |
@@ -740,6 +747,15 @@ The 33 ms figure in the Python README was measured on a T4 GPU and doesn't apply
 Latency is per *call*, not per question. The architecture is built around batching every question
 into one forward pass, so asking four questions together costs about the same as asking one. Put
 related questions in one `QuestionSet` rather than calling `Predict` once per question.
+
+An INT8 export is the exception. Its graph takes each activation's quantization range from the
+whole batch, padding included, so questions sharing a call would change each other's answers. On
+the English INT8 checkpoint, across the 29 questions of this repository's golden parity cases, that
+moved `answer_confidence` by up to 0.39 and changed 7 decisions; fp32 moved none. The engine detects
+such a graph at load and runs it one question per inference call, so latency grows with the number
+of questions: on an i9-13900KF, two ten-option choice questions of about 125 tokens each take
+106 ms instead of 94 ms, and with a third, longer question the call takes 170 ms either way, since
+rows are no longer padded to the longest.
 
 ---
 

@@ -22,6 +22,12 @@ First release: a port of the Veya Python SDK, tested against veya (Python) 0.3.2
 
 ### Fixed
 
+- An INT8 (dynamically quantized) export no longer answers a question differently depending on
+  which other questions share the `Predict` call. Such a graph ranges its activations over the whole
+  batch, padding included, so the engine now runs it one question per inference call. On the English
+  INT8 checkpoint, over the 29 questions of the golden parity cases, sharing a call moved
+  `answer_confidence` by up to 0.39 and changed 7 decisions; now none move. fp32 exports were not
+  affected and still run as one batch.
 - Undetermined Latin text uses the router's configured default, including its route reason.
 - Language detection counts unlisted scripts, distinguishes mixed-language fields and lines
   (`MixedSegment`), and applies current script, stopword and loanword rules.

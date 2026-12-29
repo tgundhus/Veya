@@ -17,6 +17,9 @@ namespace Veya;
 /// <para>
 /// Every question in a <see cref="QuestionSet"/> is answered by a single batched inference call,
 /// matching Python's single forward pass — asking five questions costs roughly what asking one does.
+/// The exception is a graph that quantizes activations at run time (an INT8 export): there each
+/// question gets its own unpadded inference call, because in a shared call its answer would depend
+/// on which other questions were asked with it. See <see cref="DynamicQuantization"/>.
 /// </para>
 /// <para>
 /// Loads either ONNX artifact layout (<see cref="VeyaArtifactLayout"/>). For the fused layout,
@@ -39,13 +42,15 @@ public sealed class VeyaEngine : IDisposable, IVeyaPredictor
     private readonly IVeyaTokenizer _tokenizer;
     private readonly SequenceBuilder.BatchBuilder _batchBuilder;
     private readonly bool _ownsTokenizer;
+    // True when rows sharing a Run would change each other's answers; see DynamicQuantization.
+    private readonly bool _isolateRows;
     private readonly Lock _tokenizerGate = new();
     // 0 = live, 1 = disposed; int so Interlocked.Exchange can operate on it.
     private int _disposed;
 
     private VeyaEngine(InferenceSession? fusedSession, InferenceSession? encoderSession,
                        InferenceSession? headSession, IVeyaTokenizer tokenizer, bool ownsTokenizer,
-                       VeyaConfig config, ModelArtifacts artifacts)
+                       VeyaConfig config, ModelArtifacts artifacts, bool isolateRows)
     {
         _fusedSession = fusedSession;
         _encoderSession = encoderSession;
@@ -53,6 +58,7 @@ public sealed class VeyaEngine : IDisposable, IVeyaPredictor
         _tokenizer = tokenizer;
         _batchBuilder = new SequenceBuilder.BatchBuilder(tokenizer, config.MaxLen, config.HeadMaxLen);
         _ownsTokenizer = ownsTokenizer;
+        _isolateRows = isolateRows;
         Config = config;
         Artifacts = artifacts;
     }
@@ -94,6 +100,10 @@ public sealed class VeyaEngine : IDisposable, IVeyaPredictor
         // using disposes sessionOptions on both success and failure; ORT copies the options at
         // CreateSession time so they are not needed after the InferenceSession constructor returns.
         using var sessionOptions = BuildSessionOptions(options);
+        var isolateRows = artifacts.Layout == VeyaArtifactLayout.Fused
+            ? DynamicQuantization.IsPresent(artifacts.ModelPath!)
+            : DynamicQuantization.IsPresent(artifacts.EncoderPath!)
+              || DynamicQuantization.IsPresent(artifacts.HeadPath!);
         InferenceSession? fusedSession = null;
         InferenceSession? encoderSession = null;
         InferenceSession? headSession = null;
@@ -115,7 +125,7 @@ public sealed class VeyaEngine : IDisposable, IVeyaPredictor
 
             tokenizer = new HfTokenizer(artifacts.TokenizerPath);
             return new VeyaEngine(fusedSession, encoderSession, headSession,
-                tokenizer, ownsTokenizer: true, config, artifacts);
+                tokenizer, ownsTokenizer: true, config, artifacts, isolateRows);
         }
         catch
         {
@@ -213,7 +223,7 @@ public sealed class VeyaEngine : IDisposable, IVeyaPredictor
         }
 
         var batch = Collator.Collate(items, _tokenizer.PadId);
-        var (logits, actLogits) = Run(batch);
+        var (logits, actLogits) = _isolateRows ? RunRowByRow(items, batch) : Run(batch);
 
         // n_act is the act_logits column count, derived from the tensor's dims[1] rather than
         // hardcoded so the code stays correct if the graph is re-exported with a wider action head.
@@ -285,6 +295,33 @@ public sealed class VeyaEngine : IDisposable, IVeyaPredictor
     /// </remarks>
     internal (float[] Logits, float[] ActLogits) Run(CollatedBatch batch) =>
         Artifacts.Layout == VeyaArtifactLayout.Fused ? RunFused(batch) : RunSplit(batch);
+
+    /// <summary>
+    /// One forward pass per question, each collated alone and so unpadded, returned in the layout
+    /// <see cref="Run"/> gives for <paramref name="batch"/>.
+    /// </summary>
+    private (float[] Logits, float[] ActLogits) RunRowByRow(List<SequenceItem> items, CollatedBatch batch)
+    {
+        var logits = new float[batch.Count * batch.MarkerCount];
+        float[]? actLogits = null;
+        var nAct = 0;
+        for (var row = 0; row < items.Count; row++)
+        {
+            var single = Collator.Collate([items[row]], _tokenizer.PadId);
+            var (rowLogits, rowActLogits) = Run(single);
+
+            // A lone row is never wider than the batch, and Predict reads only MarkerCounts[row]
+            // logits of it, so the columns past its own width can stay zero.
+            rowLogits.CopyTo(logits.AsSpan(row * batch.MarkerCount));
+            if (actLogits is null)
+            {
+                nAct = rowActLogits.Length;
+                actLogits = new float[batch.Count * nAct];
+            }
+            rowActLogits.CopyTo(actLogits.AsSpan(row * nAct));
+        }
+        return (logits, actLogits!);
+    }
 
     private (float[] Logits, float[] ActLogits) RunFused(CollatedBatch batch)
     {
