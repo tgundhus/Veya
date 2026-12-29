@@ -75,8 +75,42 @@ def _collate_items_numpy(batch: List[List[Dict[str, Any]]], pad_id: int) -> Dict
     }
 
 
+def _quantizes_activations_at_run_time(onnx_path: str) -> bool:
+    """Whether the graph file names a `DynamicQuantize*` op, as an INT8 export from
+    `scripts/export_onnx.py --quantize` does.
+
+    `DynamicQuantizeLinear` takes one scale and zero point per tensor from that tensor's minimum
+    and maximum, and the tensor spans the whole batch, padding positions included. The attention
+    mask keeps padding out of attention but not out of that range, so in a shared run every row's
+    arithmetic depends on the other rows and on how far they made it pad. Over the 29 questions of
+    the English golden parity cases, asked alone and again beside other questions, the INT8 graph
+    moved `answer_confidence` by up to 0.30 (choice), 0.23 (score) and 0.39 (noul) and changed 7
+    decisions; the fp32 graph moved none of them in the fourth decimal.
+
+    An op type is plain ASCII in the protobuf, so a byte search finds it without the `onnx`
+    package, inside subgraphs and functions too. A false positive only costs batching. The file is
+    read once, in 1 MiB pieces: a few MB when the weights are in an external `.data` file, all of
+    it when they are inline.
+    """
+    needle = b"DynamicQuantize"    # also the prefix of DynamicQuantizeMatMul / DynamicQuantizeLSTM
+    tail = b""
+    with open(onnx_path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                return False
+            if needle in tail + chunk:
+                return True
+            tail = chunk[-(len(needle) - 1):]    # a name cut by the read boundary is still found
+
+
 class ONNXAgent(HookRegistry):
-    """System 1 decision model runtime via ONNX: fast CPU-optimized decisions."""
+    """System 1 decision model runtime via ONNX: fast CPU-optimized decisions.
+
+    Every question row of a call shares one session run, except on a graph that quantizes
+    activations at run time (an INT8 export): there each row gets its own unpadded run, because in
+    a shared run its answer would depend on which other questions and states were in the call.
+    """
 
     # Opt-in hooks; defaults keep a hand-built instance working and make an unset hook a no-op.
     # `hooks`/`_hooks_mutex` come from HookRegistry.
@@ -90,6 +124,9 @@ class ONNXAgent(HookRegistry):
     decision_policy = "canonical"
     _tokenizer_backend = "transformers"
     _cpu_only = False
+    # True when rows sharing a session run would change each other's answers; set in __init__ from
+    # `_quantizes_activations_at_run_time`. A hand-built instance keeps the shared run.
+    _isolate_rows = False
 
     def __init__(
         self,
@@ -264,6 +301,7 @@ class ONNXAgent(HookRegistry):
                 RuntimeWarning, stacklevel=2,
             )
             self.session = ort.InferenceSession(onnx_path, sess_options=so, providers=["CPUExecutionProvider"])
+        self._isolate_rows = _quantizes_activations_at_run_time(onnx_path)
 
         self.temperature_raw = self.cfg.get("temperature", [1.0, 1.0, 1.0])
         self.temperature_by_options_raw = self.cfg.get("temperature_by_options", {})
@@ -773,6 +811,20 @@ class ONNXAgent(HookRegistry):
                           "state_stats": state_stats})
         return items
 
+    def _run_rows(self, per_state_items: List[List[Dict[str, Any]]], k_cols: int):
+        """One session run per question row, each collated alone and so unpadded, stacked into the
+        `(rows, k_cols)` logits and `(rows, 2)` act logits a shared run of the same rows returns."""
+        rows = [item for items in per_state_items for item in items]
+        # The graph's own fill for a masked slot; a lone row is never wider than the shared layout.
+        logits = np.full((len(rows), k_cols), -1e4, dtype=np.float32)
+        act_logits = []
+        for r, item in enumerate(rows):
+            out = self.session.run(["logits", "act_logits"],
+                                   _collate_items_numpy([[item]], self.tok.pad_token_id))
+            logits[r, :out[0].shape[1]] = out[0][0]
+            act_logits.append(out[1][0])
+        return logits, np.stack(act_logits)
+
     def _decode_answers(self, logits, act, items: List[Dict[str, Any]], ids: List[str],
                         internal: Dict[str, Any], offset: int,
                         lang: Optional[str] = None, full_precision: bool = False) -> Dict[str, Any]:
@@ -893,9 +945,12 @@ class ONNXAgent(HookRegistry):
                 ort_inputs = _collate_items_numpy(per_state_items, self.tok.pad_token_id)
 
                 # Run ONNX inference
-                ort_outs = self.session.run(["logits", "act_logits"], ort_inputs)
-                logits = ort_outs[0]
-                act_logits = ort_outs[1]
+                if self._isolate_rows:
+                    logits, act_logits = self._run_rows(per_state_items, ort_inputs["marker_mask"].shape[1])
+                else:
+                    ort_outs = self.session.run(["logits", "act_logits"], ort_inputs)
+                    logits = ort_outs[0]
+                    act_logits = ort_outs[1]
 
                 # Compute softmax for actions manually in numpy
                 act_exp = np.exp(act_logits - np.max(act_logits, axis=-1, keepdims=True))

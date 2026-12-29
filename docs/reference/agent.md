@@ -28,6 +28,18 @@ checkpoint; accuracy-safe int8 would need QAT or SmoothQuant-style outlier handl
 graph is CPU-only: ONNX Runtime has no INT8 MatMul kernel on the CUDAExecutionProvider, and a GPU
 provider silently falls back per node.
 
+`ONNXAgent` runs an INT8 graph one question row per session run. The run-time activation scale is
+taken over the whole input tensor, and that tensor holds every row of the run and its padding, so
+in a shared run a question's answer would depend on which other questions and states were asked
+with it. Over the 29 questions of the English parity cases, asked alone and again beside other
+questions, a shared run moved `answer_confidence` by up to 0.30 (`choice`), 0.23 (`score`) and 0.39
+(`noul`) and changed 7 decisions; the fp32 graph moved none of them in the fourth decimal. Run
+alone, an answer depends only on its question and state, whether it comes from `predict`,
+`predict_batch` or `predict_long`. `ONNXAgent` detects such a graph when it loads it, by the
+`DynamicQuantize*` operators in the file, and keeps the single shared run for fp32. The cost is
+batching: four questions about one email took 184 ms instead of 152 ms on a desktop CPU, a single
+question and a batch of eight states took the same time either way.
+
 ```bash
 python scripts/export_onnx.py --model convaiinnovations/laya --output veya.onnx --quantize
 ```

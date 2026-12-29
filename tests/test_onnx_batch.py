@@ -374,6 +374,97 @@ check("single option/a run that already has two or more slots is sent as before"
       wide.session.marker_widths, [3])
 
 
+# ---------------------------------------------------------------- run-time quantized (INT8) graphs
+# A dynamically quantized graph takes one activation range per tensor, over the whole batch and its
+# padding, so a row's logits move with whatever else is in the run. This stub does the same: `spread`
+# is batch-wide. On such a graph every row has to run alone and unpadded, or an answer depends on
+# which other questions and states were asked with it.
+class _BatchRangeSession:
+    def __init__(self):
+        self.calls = []          # rows per session run
+        self.padding = []        # padded positions per session run
+
+    def run(self, names, inputs):
+        ids, att, mask = inputs["input_ids"], inputs["attention_mask"], inputs["marker_mask"]
+        self.calls.append(len(ids))
+        self.padding.append(int((att == 0).sum()))
+        spread = ids.shape[1] + float(ids.mean())
+        own = 1.0 + ((ids * att).sum(axis=1) % 5)
+        slots = 1.0 + np.arange(mask.shape[1], dtype=np.float32)
+        logits = np.where(mask, own[:, None] * slots * 40.0 / spread, -1e4).astype(np.float32)
+        act = np.stack([own / spread, np.zeros_like(own)], axis=1).astype(np.float32)
+        return [logits, act]
+
+
+def _range_agent(isolate):
+    a = _bare_onnx()
+    a.cfg = {"max_len": 512, "head_max_len": 256}    # room for rows of different lengths, so a shared run pads
+    a.session = _BatchRangeSession()
+    a._isolate_rows = isolate
+    return a
+
+
+check("int8/a hand-built agent keeps the shared run", _bare_onnx()._isolate_rows, False)
+
+DEPT_ONLY = {"dept": QUESTIONS["dept"]}
+shared = _range_agent(False)
+check_true("int8/the stub notices company (so the checks below are not vacuous)",
+           shared.predict("aa", DEPT_ONLY)["answers"]["dept"] != shared.predict("aa", QUESTIONS)["answers"]["dept"])
+check_true("int8/a shared run pads the shorter row", shared.session.padding[-1] > 0, shared.session.padding)
+
+isolated = _range_agent(True)
+alone = {qid: isolated.predict("aa", {qid: q})["answers"][qid] for qid, q in QUESTIONS.items()}
+isolated.session.calls.clear()
+isolated.session.padding.clear()
+together = isolated.predict("aa", QUESTIONS)
+check("int8/an answer does not change when another question joins the call", together["answers"], alone)
+check("int8/each question row gets its own run", isolated.session.calls, [1] * len(QUESTIONS))
+check("int8/a lone row is not padded", isolated.session.padding, [0] * len(QUESTIONS))
+check("int8/usage counts the same tokens as a shared run", together["usage"],
+      _range_agent(False).predict("aa", QUESTIONS)["usage"])
+
+isolated = _range_agent(True)
+per_state = [isolated.predict(s, QUESTIONS) for s in STATES]
+isolated.session.calls.clear()
+check("int8/predict_batch answers each state as predict does", isolated.predict_batch(STATES, QUESTIONS), per_state)
+check("int8/predict_batch runs one row at a time", isolated.session.calls, [1] * (len(STATES) * len(QUESTIONS)))
+check("int8/chunking does not change the answers",
+      _range_agent(True).predict_batch(STATES, QUESTIONS, batch_size=2, sort_by_length=True), per_state)
+
+narrow = _bare_onnx()
+narrow.session = _ExportedGraphSession()
+narrow._isolate_rows = True
+got = narrow.predict("aa", {**ONE_OPTION, "flag": QUESTIONS["flag"], "wide": QUESTIONS["dept"]})["answers"]
+check("int8/each row is sent at its own width, a single option still padded to two",
+      narrow.session.marker_widths, [2, 2, 3])
+check("int8/rows of different widths decode to their own options",
+      (got["dept"]["probabilities"], sorted(got["wide"]["probabilities"])),
+      ({"billing": 1.0}, ["billing", "sales", "support"]))
+
+# Detection reads the graph file for the op name; no onnx package and no real export needed.
+import tempfile  # noqa: E402
+
+from veya.onnx_agent import _quantizes_activations_at_run_time  # noqa: E402
+
+with tempfile.TemporaryDirectory() as _tmp:
+    def _graph(content):
+        path = os.path.join(_tmp, "graph.onnx")
+        with open(path, "wb") as f:
+            f.write(content)
+        return _quantizes_activations_at_run_time(path)
+
+    MIB = 1 << 20
+    check("detect/DynamicQuantizeLinear", _graph(b"\x0a\x15" + b"DynamicQuantizeLinear" + b"\xab" * 64), True)
+    check("detect/DynamicQuantizeMatMul", _graph(b"\xab" * 64 + b"DynamicQuantizeMatMul"), True)
+    check("detect/an fp32 graph", _graph(b"\xab" * 64 + b"MatMul" + b"\xab" * 64), False)
+    check("detect/static QuantizeLinear has its ranges in the graph", _graph(b"QuantizeLinear DequantizeLinear"), False)
+    check("detect/an empty file", _graph(b""), False)
+    for start in (-21, -20, -7, -1, 0):
+        check("detect/an op name starting %d bytes from a read boundary" % start,
+              _graph(b"\xab" * (MIB + start) + b"DynamicQuantizeLinear" + b"\xab" * 64), True)
+    check("detect/an op name in a later read", _graph(b"\xab" * (3 * MIB + 10) + b"DynamicQuantizeLinear"), True)
+
+
 # --------------------------------------------------------------------------- report
 print("\n%d passed, %d failed" % (len(PASS), len(FAIL)))
 for f in FAIL:

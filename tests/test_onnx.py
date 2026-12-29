@@ -160,6 +160,42 @@ def test_onnx_numerical_parity(exported):
 
 
 @pytest.mark.skipif(not HAS_ONNX, reason="onnx and onnxruntime are required")
+def test_int8_answers_do_not_depend_on_the_rest_of_the_call(exported, tmp_path):
+    """An answer from an INT8 export is the same alone, with other questions, and in a batch.
+
+    A dynamically quantized graph ranges its activations over the whole run, padding included, so
+    rows sharing a run change each other's answers; ONNXAgent runs such a graph one row at a time.
+    """
+    from scripts.export_onnx import quantize_model
+
+    onnx_path, _ = exported
+    assert not ONNXAgent(MODEL_ID, onnx_path)._isolate_rows
+    agent = ONNXAgent(MODEL_ID, quantize_model(onnx_path, str(tmp_path / "veya.int8.onnx")))
+    assert agent._isolate_rows
+
+    states = ["Subject: Double charged on invoice 88213\n\nI was billed twice this month and the second "
+              "charge has not been refunded. If it is not fixed today I am cancelling the account.",
+              [{"role": "user", "content": "where is my refund?"},
+               {"role": "assistant", "content": "I can check that for you."},
+               {"role": "user", "content": "you said that last week"}]]
+    questions = {
+        "department": {"type": "choice", "instructions": "Which department should handle this?",
+                       "criteria": {"billing": "invoices, payments, double charges, refunds",
+                                    "technical": "bugs, outages, integration errors",
+                                    "account": "logins, seats, plan changes"}},
+        "urgency": {"type": "score", "instructions": "How urgent is this request?",
+                    "criteria": ["not urgent", "this week", "today", "drop everything"]},
+        "churn_risk": {"type": "noul", "instructions": "The customer threatens to cancel the account."},
+    }
+    batch = agent.predict_batch(states, questions)
+    for state, batched in zip(states, batch):
+        together = agent.predict(state, questions)["answers"]
+        assert batched["answers"] == together
+        for qid, question in questions.items():
+            assert agent.predict(state, {qid: question})["answers"][qid] == together[qid], qid
+
+
+@pytest.mark.skipif(not HAS_ONNX, reason="onnx and onnxruntime are required")
 def test_dotnet_export_verifies_selected_checkpoint(tmp_path, monkeypatch, capsys):
     """A compatible checkpoint beside the export must not become its reference."""
     import importlib.util
