@@ -13,7 +13,7 @@ $worker = (Resolve-Path .\target\release\veya-worker.exe).Path
 .\tools\target\release\veya-serve.exe --worker $worker --model $env:VEYA_TEST_MODEL --runtime $env:ORT_DYLIB_PATH --threads 4 --port 8000
 ```
 
-See [local setup](../../LOCAL_SETUP.md) for model and runtime paths. Add `--multilingual` and the absolute path to a second checkpoint to route non-English inputs. Use `--port 0` for an OS-assigned port. Without flags the server reads `VEYA_PORT` and `VEYA_THREADS`, defaulting to port 8000 and one CPU thread. Press Ctrl+C to stop accepting requests, finish outstanding work and reap the worker.
+See [local setup](../../LOCAL_SETUP.md) for model and runtime paths. Add `--multilingual` and the absolute path to a second checkpoint to route non-English inputs. Use `--port 0` for an OS-assigned port. Without flags the server reads `VEYA_PORT` and `VEYA_THREADS`, defaulting to port 8000 and one CPU thread. Press Ctrl+C to stop accepting requests, interrupt pending reads and inference, and reap the worker.
 
 Any local process can use the default service. For a shared machine, set a private, nonempty `VEYA_API_KEY` in the server's environment before startup and send it as a bearer token over loopback. The worker does not inherit that setting. Do not expose this service through a reverse proxy. The service rejects browser origins, cross-site fetch metadata, non-local Host headers and forwarded requests. It does not log request text, write decisions to disk or contact remote inference endpoints.
 
@@ -45,7 +45,7 @@ Use the [worker fields and limits](../../veya-rust/PROTOCOL.md) and omit `id` an
 
 Selection caching is opt-in and shared across clients of this process. Leave `cache` off for private text. Use `/clear` between sessions. The service has no remote checkpoint loading, persistent cache or automatic request coalescing. Extra controls unsupported by the worker are rejected. Send explicit batches of up to 16 rows within the 64-pair budget.
 
-Requests have a ten-second receive deadline, an 8 KiB header limit and a 64 KiB body and worker-frame limit. A busy worker replies with 503 and a retry hint. An inference timeout at 30 seconds discards the worker and returns 504. Restart the service to recover a failed worker. Responses include inference timing for successful inference requests.
+Requests have a ten-second receive deadline, an 8 KiB header limit and a 64 KiB body and worker-frame limit. A busy worker replies with 503 and a retry hint. An inference timeout at 30 seconds discards the worker and returns 504. The next inference request starts a fresh worker, with an empty cache, within that request's time budget. The server never replays a failed request. Responses include inference timing for successful inference requests.
 
 ## Local validation
 

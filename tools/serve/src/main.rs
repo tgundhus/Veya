@@ -25,6 +25,9 @@ const INFERENCE_LIMIT: Duration = Duration::from_secs(30);
 
 struct Server {
     worker: Mutex<Worker>,
+    executable: PathBuf,
+    arguments: Vec<OsString>,
+    shutdown: Arc<AtomicBool>,
     bearer: Option<String>,
     port: u16,
     multilingual: bool,
@@ -82,7 +85,15 @@ impl Server {
             }
             _ => return Err("invalid VEYA_API_KEY"),
         };
-        let worker = Worker::spawn(&exe.ok_or(USAGE)?, &worker_args).map_err(
+        let executable = exe.ok_or(USAGE)?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker = Worker::spawn_interruptible(
+            &executable,
+            &worker_args,
+            INFERENCE_LIMIT,
+            shutdown.clone(),
+        )
+        .map_err(
             |_| "worker startup failed, check absolute paths, limits and model configuration",
         )?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
@@ -94,6 +105,9 @@ impl Server {
         Ok((
             Self {
                 worker: Mutex::new(worker),
+                executable,
+                arguments: worker_args,
+                shutdown,
                 bearer,
                 port,
                 multilingual,
@@ -104,7 +118,7 @@ impl Server {
     }
 
     fn respond(&self, stream: &mut TcpStream) -> Result<(Value, Option<Duration>), Status> {
-        let incoming = http::read(stream, self.port, self.bearer.as_deref())?;
+        let incoming = http::read(stream, self.port, self.bearer.as_deref(), &self.shutdown)?;
         let Some((route, body)) = incoming else {
             let online = match self.worker.try_lock() {
                 Ok(mut worker) => worker.is_running(),
@@ -120,10 +134,7 @@ impl Server {
         let request = contract::prepare(&route, body, self.multilingual)?;
         let start = Instant::now();
         let reply = self
-            .worker
-            .try_lock()
-            .map_err(|_| BUSY)?
-            .call_timeout(request.clone(), INFERENCE_LIMIT)
+            .forward(request.clone())
             .map_err(|err| match err.kind() {
                 io::ErrorKind::InvalidInput => (413, "frame too large"),
                 io::ErrorKind::TimedOut => (504, "inference timeout"),
@@ -142,8 +153,31 @@ impl Server {
         }
     }
 
+    fn forward(&self, request: Value) -> io::Result<Value> {
+        let mut worker = self
+            .worker
+            .try_lock()
+            .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+        let started = Instant::now();
+        // Replace a failed session only for a *new* caller. A timeout or
+        // unexpected exit may have occurred after the preceding call ran.
+        if !worker.is_running() {
+            *worker = Worker::spawn_interruptible(
+                &self.executable,
+                &self.arguments,
+                INFERENCE_LIMIT,
+                self.shutdown.clone(),
+            )
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::TimedOut => error,
+                _ => io::Error::other("worker restart failed"),
+            })?;
+        }
+        worker.call_timeout(request, INFERENCE_LIMIT.saturating_sub(started.elapsed()))
+    }
+
     fn run(self, listener: TcpListener) -> io::Result<()> {
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = self.shutdown.clone();
         let stopping = stop.clone();
         let addr = listener.local_addr()?;
         ctrlc::set_handler(move || {
@@ -159,7 +193,19 @@ impl Server {
             if stop.load(Ordering::Acquire) {
                 break;
             }
-            let mut stream = connection?;
+            let mut stream = match connection {
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    continue;
+                }
+                other => other?,
+            };
             clients.retain(|job| !job.is_finished());
             if clients.len() == MAX_CLIENTS {
                 let _ = http::send(&mut stream, Err(BUSY));

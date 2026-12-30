@@ -66,6 +66,17 @@ fn loopback_routes_share_one_local_worker() {
     let select = json!({"state":state,"instructions":"Which team?","options":[["access","password"],["billing","charges"]],"cache":true});
     assert_eq!(post("/select", select.clone()).1["cached"], false);
     assert_eq!(post("/select", select.clone()).1["cached"], true);
+    {
+        let mut worker = server.worker.lock().unwrap();
+        let error = worker
+            .call_timeout(json!({"op":"clear"}), Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(!worker.is_running());
+    }
+    // A new request starts a fresh child, no cache from the lost session.
+    assert_eq!(post("/select", select.clone()).1["cached"], false);
+    assert_eq!(post("/select", select.clone()).1["cached"], true);
     assert_eq!(post("/clear", json!({})).1["cleared"], true);
     assert_eq!(post("/select", select).1["cached"], false);
 }

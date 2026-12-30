@@ -2,6 +2,7 @@ use super::{Status, wire};
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use veya_worker_io::MAX_FRAME;
@@ -82,32 +83,40 @@ fn inspect(
     }
 }
 
-fn receive(stream: &mut TcpStream, data: &mut [u8], deadline: Instant) -> Result<usize, Status> {
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .ok_or(TIMEOUT)?;
-    stream
-        .set_read_timeout(Some(remaining))
-        .map_err(|_| TIMEOUT)?;
-    match stream.read(data) {
-        Ok(0) => Err(BAD),
-        Ok(n) => Ok(n),
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            ) =>
-        {
-            Err(TIMEOUT)
+fn receive(
+    stream: &mut TcpStream,
+    data: &mut [u8],
+    deadline: Instant,
+    shutdown: &AtomicBool,
+) -> Result<usize, Status> {
+    while !shutdown.load(Ordering::Acquire) {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(TIMEOUT)?;
+        stream
+            .set_read_timeout(Some(remaining.min(Duration::from_millis(200))))
+            .map_err(|_| TIMEOUT)?;
+        match stream.read(data) {
+            Ok(0) => return Err(BAD),
+            Ok(n) => return Ok(n),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => return Err(BAD),
         }
-        Err(_) => Err(BAD),
     }
+    Err(super::BUSY)
 }
 
 pub fn read(
     stream: &mut TcpStream,
     port: u16,
     bearer: Option<&str>,
+    shutdown: &AtomicBool,
 ) -> Result<Option<(String, Value)>, Status> {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut input = [0; HEADERS];
@@ -116,7 +125,7 @@ pub fn read(
         if used == input.len() {
             return Err((431, "headers too large"));
         }
-        used += receive(stream, &mut input[used..], deadline)?;
+        used += receive(stream, &mut input[used..], deadline, shutdown)?;
         let mut headers = [httparse::EMPTY_HEADER; 32];
         let mut parsed = httparse::Request::new(&mut headers);
         if let httparse::Status::Complete(n) = parsed.parse(&input[..used]).map_err(|_| BAD)? {
@@ -137,7 +146,7 @@ pub fn read(
     let mut body = vec![0; length];
     body[..received].copy_from_slice(&input[offset..used]);
     while received < length {
-        received += receive(stream, &mut body[received..], deadline)?;
+        received += receive(stream, &mut body[received..], deadline, shutdown)?;
     }
     Ok(Some((path, wire::parse(&body).map_err(|_| BAD)?)))
 }
@@ -167,15 +176,44 @@ pub fn send(
             "Server-Timing: inference;dur={ms:.2}\r\nX-Inference-Time-Ms: {ms:.2}\r\n"
         ));
     }
-    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     response.push_str("\r\n");
-    stream.write_all(response.as_bytes())?;
-    stream.write_all(&body)
+    let deadline = Instant::now() + Duration::from_secs(3);
+    for mut bytes in [response.as_bytes(), body.as_slice()] {
+        while !bytes.is_empty() {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(io::ErrorKind::TimedOut)?;
+            stream.set_write_timeout(Some(remaining))?;
+            let sent = stream.write(bytes)?;
+            if sent == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            bytes = &bytes[sent..];
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_does_not_wait_for_an_idle_client() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _idle = TcpStream::connect(addr).unwrap();
+        let mut stream = listener.accept().unwrap().0;
+        assert_eq!(
+            read(&mut stream, addr.port(), None, &AtomicBool::new(true)),
+            Err(super::super::BUSY)
+        );
+        let expired = Instant::now() - Duration::from_millis(1);
+        assert_eq!(
+            receive(&mut stream, &mut [0; 8], expired, &AtomicBool::new(false)),
+            Err(TIMEOUT)
+        );
+    }
 
     fn inspect_post(headers: &str, key: Option<&str>) -> Result<usize, Status> {
         let input = format!(

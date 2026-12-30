@@ -8,8 +8,10 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const MAX_FRAME: usize = 65_536;
 const MAX_ID: u64 = (1 << 53) - 1;
@@ -28,6 +30,62 @@ fn read_frame(reader: &mut impl BufRead) -> io::Result<Value> {
         return Err(invalid_frame());
     }
     serde_json::from_slice(&bytes).map_err(|_| invalid_frame())
+}
+
+// Some characters take six bytes on the wire. Bound the serialized frame as
+// it grows, including when a client supplies structured or escaped text.
+struct Frame(Vec<u8>);
+
+impl Write for Frame {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_FRAME - self.0.len() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode(request: &Value) -> io::Result<Vec<u8>> {
+    let mut frame = Frame(Vec::new());
+    serde_json::to_writer(&mut frame, request)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "request exceeds frame limit"))?;
+    frame.0.push(b'\n');
+    Ok(frame.0)
+}
+
+fn wait_for_reply(
+    inbox: &Receiver<Value>,
+    timeout: Duration,
+    shutdown: Option<&AtomicBool>,
+) -> io::Result<Value> {
+    let start = Instant::now();
+    loop {
+        if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "stopping worker",
+            ));
+        }
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "worker timed out"));
+        }
+        let wait = if shutdown.is_some() {
+            left.min(Duration::from_millis(100))
+        } else {
+            left
+        };
+        match inbox.recv_timeout(wait) {
+            Ok(reply) => return Ok(reply),
+            Err(RecvTimeoutError::Disconnected) => return Err(invalid_frame()),
+            Err(RecvTimeoutError::Timeout) => (),
+        }
+    }
 }
 
 // The I/O thread owns both child pipes. A timeout on either a full input
@@ -57,6 +115,7 @@ pub struct Worker {
     requests: Option<SyncSender<Vec<u8>>>,
     responses: Receiver<Value>,
     next_id: u64,
+    shutdown: Option<Arc<AtomicBool>>,
 }
 
 impl Drop for Worker {
@@ -67,6 +126,32 @@ impl Drop for Worker {
 
 impl Worker {
     pub fn spawn(exe: &Path, args: &[OsString]) -> io::Result<Self> {
+        Self::launch(exe, args, TIMEOUT, None)
+    }
+
+    /// Allow a service to interrupt readiness and active inference waits on
+    /// shutdown, including when the child's native runtime has stopped responding.
+    pub fn spawn_interruptible(
+        exe: &Path,
+        args: &[OsString],
+        timeout: Duration,
+        shutdown: Arc<AtomicBool>,
+    ) -> io::Result<Self> {
+        Self::launch(exe, args, timeout, Some(shutdown))
+    }
+
+    fn launch(
+        exe: &Path,
+        args: &[OsString],
+        timeout: Duration,
+        shutdown: Option<Arc<AtomicBool>>,
+    ) -> io::Result<Self> {
+        if shutdown
+            .as_deref()
+            .is_some_and(|s| s.load(Ordering::Acquire))
+        {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         if !exe.is_absolute() || !exe.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -97,13 +182,14 @@ impl Worker {
             requests: Some(tx),
             responses: inbox,
             next_id: 1,
+            shutdown,
         };
         let input = worker.child.stdin.take().ok_or_else(invalid_frame)?;
         let output = worker.child.stdout.take().ok_or_else(invalid_frame)?;
         std::thread::Builder::new()
             .name("veya-worker-io".into())
             .spawn(move || pump(input, output, rx, reply))?;
-        let ready = worker.receive(TIMEOUT)?;
+        let ready = worker.receive(timeout)?;
         if ready["version"] != 1 || ready["ready"] != true {
             return Err(invalid_frame());
         }
@@ -118,15 +204,8 @@ impl Worker {
     }
 
     fn receive(&mut self, timeout: Duration) -> io::Result<Value> {
-        self.responses.recv_timeout(timeout).map_err(|e| {
-            self.stop();
-            match e {
-                RecvTimeoutError::Timeout => {
-                    io::Error::new(io::ErrorKind::TimedOut, "worker timed out")
-                }
-                RecvTimeoutError::Disconnected => invalid_frame(),
-            }
-        })
+        wait_for_reply(&self.responses, timeout, self.shutdown.as_deref())
+            .inspect_err(|_| self.stop())
     }
 
     pub fn is_running(&mut self) -> bool {
@@ -138,19 +217,24 @@ impl Worker {
     }
 
     pub fn call_timeout(&mut self, mut request: Value, timeout: Duration) -> io::Result<Value> {
+        if timeout.is_zero() {
+            self.stop();
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if self
+            .shutdown
+            .as_deref()
+            .is_some_and(|s| s.load(Ordering::Acquire))
+        {
+            self.stop();
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let id = self.next_id;
         let object = request.as_object_mut().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "expected worker request")
         })?;
         object.insert("id".into(), Value::from(id));
-        let mut bytes = serde_json::to_vec(&request)?;
-        if bytes.len() > MAX_FRAME {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "request exceeds frame limit",
-            ));
-        }
-        bytes.push(b'\n');
+        let bytes = encode(&request)?;
         if !self
             .requests
             .as_ref()
@@ -201,5 +285,26 @@ mod tests {
     #[test]
     fn no_path_search() {
         assert!(Worker::spawn(Path::new("veya-worker"), &[]).is_err());
+    }
+
+    #[test]
+    fn encoded_limit_includes_json_escapes_but_not_newline() {
+        let max = Value::from("v".repeat(MAX_FRAME - 2));
+        assert_eq!(encode(&max).unwrap().len(), MAX_FRAME + 1);
+        let escaped = Value::from("\0".repeat(MAX_FRAME / 6 + 1));
+        assert_eq!(
+            encode(&escaped).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn pending_reply_can_be_interrupted_without_waiting_for_timeout() {
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let stop = AtomicBool::new(true);
+        let err = wait_for_reply(&rx, TIMEOUT, Some(&stop)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        let err = wait_for_reply(&rx, Duration::ZERO, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 }
