@@ -48,9 +48,8 @@ Choose a new destination directory.
 cargo run --release --locked --manifest-path tools/Cargo.toml --bin veya-model -- export --checkpoint models/source --output models/english
 ```
 
-This writes an FP32 graph. For the original English and multilingual
-checkpoints, use the [reference comparison](BENCHMARKS.md#verify-an-fp32-export)
-before evaluating a quantized or tuned version.
+This writes an FP32 graph. [Test the export](BENCHMARKS.md#test-an-export)
+and measure its routing quality before evaluating a quantized or tuned version.
 
 ## Make a decision
 

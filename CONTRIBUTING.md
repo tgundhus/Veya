@@ -36,8 +36,8 @@ cargo test --release --locked --all-targets -- --include-ignored --test-threads=
 cargo test --release --locked --manifest-path tools/Cargo.toml --workspace --all-targets -- --include-ignored --test-threads=1
 ```
 
-For checkpoint conversion changes, [compare both FP32 exports](BENCHMARKS.md#verify-an-fp32-export)
-against their reference scores.
+For checkpoint conversion changes, [test both exported graphs](BENCHMARKS.md#test-an-export)
+and compare routing quality on labeled cases for each language.
 
 For changes to the worker, include a runnable contract check under
 [veya-rust/tests](veya-rust/tests). Update the

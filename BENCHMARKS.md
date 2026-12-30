@@ -46,35 +46,19 @@ include the mapping from the original corpus to this input format.
 4. Report startup time, peak memory and any worker cache measurements separately.
    A repeated cache hit bypasses model inference.
 
-## Verify an FP32 export
+## Test an export
 
-The [reference checker](veya-rust/examples/verify_export.rs) sends one
-synthetic batch to the worker's raw graph interface. The batch covers
-three question types, mixed sequence lengths and a masked marker. The
-[English](veya-rust/tests/fixtures/english-fp32.json) and
-[multilingual](veya-rust/tests/fixtures/multilingual-fp32.json) files each
-contain nine reference scores and six action logits from the original model.
-Match the SHA-256 digest of `model.safetensors` to the `english` or
-`multilingual` entry in the [checkpoint manifest](verify/checkpoints.json)
-before exporting.
-
-Run in PowerShell from the repository root. Use the matching original
-checkpoints [exported to FP32](tools/model/README.md), the path to the
-inference graph in each export and the ONNX Runtime library from
-[local setup](LOCAL_SETUP.md). Adjust the graph directories as needed.
+Set `ORT_DYLIB_PATH` as described in [local setup](LOCAL_SETUP.md). Point
+`VEYA_TEST_MODEL` at the English export directory. Set
+`VEYA_TEST_MULTILINGUAL` to exercise the multilingual graph too.
 
 ```powershell
-cargo build --release --locked --bin veya-worker
-$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { '.\target' }
-$worker = (Resolve-Path (Join-Path $target 'release\veya-worker.exe')).Path
-$english = (Resolve-Path .\models\english\model.onnx).Path
-$multi = (Resolve-Path .\models\multilingual\model.onnx).Path
-cargo run --release --locked --example verify_export -- $worker $english $env:ORT_DYLIB_PATH .\veya-rust\tests\fixtures\english-fp32.json
-cargo run --release --locked --example verify_export -- $worker $multi $env:ORT_DYLIB_PATH .\veya-rust\tests\fixtures\multilingual-fp32.json
+$env:VEYA_TEST_MODEL = (Resolve-Path .\models\english).Path
+$env:VEYA_TEST_MULTILINGUAL = (Resolve-Path .\models\multilingual).Path
+cargo test --release --locked --test graph -- --include-ignored --test-threads=1
 ```
 
-The checker prints the largest absolute error for each output and fails
-if a score differs by more than 0.001, an action logit differs by more
-than 0.01, or a difference is non-finite. This compares numerical behavior
-on one batch. Measure routing quality separately on labeled cases, especially
-after quantization or fine-tuning.
+The [worker tests](veya-rust/tests/graph.rs) check framing, padding, masked
+options and repeated inference in one session. They can catch a broken
+export but cannot establish model accuracy. Compare labeled decisions
+on the same workload before and after changes to weights or quantization.
