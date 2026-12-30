@@ -130,6 +130,27 @@ fn produces_shared_trainable_graph_and_quantized_copy() -> Result<()> {
 }
 
 #[test]
+fn special_token_config_is_preserved_in_laya_lookup_order() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut opts = fixture(tmp.path())?;
+    let special = "tokenizer/tokenizer_config.json";
+    let fallback = br#"{"mask_token":"<mask>"}"#;
+    let nested = br#"{ "mask_token": "[MASK]" }"#;
+    fs::write(opts.checkpoint.join("tokenizer_config.json"), fallback)?;
+    export(&opts)?;
+    assert_eq!(fs::read(opts.output.join(special))?, fallback);
+    assert!(!opts.output.join("tokenizer_config.json").exists());
+    opts.output = tmp.path().join("nested");
+    fs::write(opts.checkpoint.join(special), b"[]")?;
+    assert!(export(&opts).is_err());
+    assert!(!opts.output.exists());
+    fs::write(opts.checkpoint.join(special), nested)?;
+    export(&opts)?;
+    assert_eq!(fs::read(opts.output.join(special))?, nested);
+    Ok(())
+}
+
+#[test]
 fn unsupported_layout_leaves_no_partial_output() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let options = fixture(tmp.path())?;

@@ -231,6 +231,15 @@ fn export(options: &Options) -> Result<()> {
         &out.join(tokenizer),
         model.shape("encoder.embeddings.tok_embeddings.weight")?[0],
     )?;
+    // Match Laya's special-token lookup and publish a single canonical copy.
+    let special = "tokenizer/tokenizer_config.json";
+    for path in [root.join(special), root.join("tokenizer_config.json")] {
+        if path.try_exists()? {
+            let (_, bytes) = config(&path)?;
+            fs::write(out.join(special), bytes)?;
+            break;
+        }
+    }
     // Preserve the validated calibration values exactly. Re-serialization can
     // round temperatures or reorder keys depending on workspace features.
     fs::write(out.join("rl_agent_config.json"), config_bytes)?;

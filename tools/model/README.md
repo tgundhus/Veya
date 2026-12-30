@@ -32,8 +32,11 @@ The exporter accepts sequential ModernBERT weights and rejects parallel option
 layouts. It checks tensor dimensions, calibration settings and token IDs against
 the embedding table. Tokenizer validation streams over the vocabulary and added
 tokens. The original tokenizer and decision configuration are copied byte for
-byte. The limits are 1 MiB per configuration, 16 MiB for the SafeTensors header
-and 128 MiB for the tokenizer.
+byte. When available, the exporter copies `tokenizer/tokenizer_config.json`
+to preserve special-token roles. It checks the checkpoint root for
+`tokenizer_config.json` if the nested file is absent. The limits are 1 MiB
+per configuration, 16 MiB for the SafeTensors header and 128 MiB for the
+tokenizer.
 
 The exporter never downloads models or runs code from a checkpoint.
 Runtime-dependent tests use the absolute `ORT_DYLIB_PATH` of a
