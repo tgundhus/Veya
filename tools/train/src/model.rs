@@ -70,6 +70,22 @@ fn bounded(dir: &Path, name: &str) -> Result<Vec<u8>> {
     Ok(fs::read(path)?)
 }
 
+const TOKENIZER_CONFIG: &str = "tokenizer/tokenizer_config.json";
+
+// Use the same special-token definitions during encoding and after publication.
+pub(crate) fn tokenizer_config(dir: &Path) -> Result<Option<PathBuf>> {
+    for name in [TOKENIZER_CONFIG, "tokenizer_config.json"] {
+        if dir.join(name).try_exists()? {
+            let path = regular(dir, name)?;
+            if path.metadata()?.len() > 1 << 20 {
+                return Err("tokenizer configuration exceeds 1 MiB".into());
+            }
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
 impl Head {
     pub fn open(dir: &Path) -> Result<Self> {
         Self::parse(&bounded(dir, "training.json")?, bounded(dir, "scorer.bin")?)
@@ -109,6 +125,9 @@ impl Head {
 
     pub fn save(mut self, source: &Path, dest: &Path, share: bool) -> Result<()> {
         fs::create_dir(dest.join("tokenizer"))?;
+        if let Some(config) = tokenizer_config(source)? {
+            fs::copy(config, dest.join(TOKENIZER_CONFIG))?;
+        }
         for name in [
             "model.onnx",
             "model.train.onnx",
@@ -248,6 +267,47 @@ pub(crate) fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_special_tokens_match_inference_lookup() -> Result<()> {
+        let source = tempfile::tempdir()?;
+        let dir = source.path();
+        fs::create_dir(dir.join("tokenizer"))?;
+        for name in [
+            "model.onnx",
+            "model.train.onnx",
+            "model.onnx.data",
+            "tokenizer/tokenizer.json",
+            "training.json",
+            "rl_agent_config.json",
+        ] {
+            fs::write(dir.join(name), b"{}")?;
+        }
+        for name in [None, Some("tokenizer_config.json"), Some(TOKENIZER_CONFIG)] {
+            if let Some(name) = name {
+                fs::write(dir.join(name), format!(r#"{{"source":"{name}"}}"#))?;
+            }
+            let inference = laya::ModelArtifacts::from_directory(dir, None)?;
+            let source_config = tokenizer_config(dir)?;
+            assert_eq!(source_config, inference.tokenizer_config_path);
+            let dest = tempfile::tempdir()?;
+            Head {
+                weights: vec![1.],
+                bias: 0.,
+                raw: vec![0; 8],
+                range: 0..4,
+            }
+            .save(dir, dest.path(), false)?;
+            let saved = laya::ModelArtifacts::from_directory(dest.path(), None)?;
+            assert_eq!(
+                saved.tokenizer_config_path.map(fs::read).transpose()?,
+                source_config.map(fs::read).transpose()?
+            );
+            assert!(!dest.path().join("tokenizer_config.json").exists());
+        }
+        Ok(())
+    }
+
     #[test]
     fn refuses_overlapping_or_redirected_parameters() {
         let mut idx = serde_json::json!({"hidden_size":1,"weights":{

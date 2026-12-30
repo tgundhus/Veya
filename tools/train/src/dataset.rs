@@ -296,6 +296,16 @@ impl Definition {
 struct Encoder {
     tokenizer: HfTokenizer,
     config: LayaConfig,
+    smoothing: f64,
+}
+
+fn smooth(target: &mut [f32], fraction: f64) {
+    if fraction != 0.0 {
+        let uniform = fraction / target.len() as f64;
+        for probability in target {
+            *probability = ((1.0 - fraction) * f64::from(*probability) + uniform) as f32;
+        }
+    }
 }
 
 impl Encoder {
@@ -374,7 +384,11 @@ impl Encoder {
                 return Err("empty question identifier".into());
             }
             let def = Definition::parse(raw)?;
-            if let Some(target) = def.target(row, id)? {
+            if let Some(mut target) = def.target(row, id)? {
+                // Existing gold and teacher distributions already encode uncertainty.
+                if teacher.is_none() && row["gold"].get(id).is_none() {
+                    smooth(&mut target, self.smoothing);
+                }
                 items.push(self.item(state, &def.question, target)?);
             }
         }
@@ -425,6 +439,7 @@ impl Encoder {
             .map(|row| {
                 let mut target = vec![0.0; count];
                 target[indices[row[label].trim()]] = 1.0;
+                smooth(&mut target, self.smoothing);
                 self.item(&Value::String(row[text].clone()), &question, target)
             })
             .collect()
@@ -507,14 +522,15 @@ pub(crate) fn compatible_csv(train: &Path, validation: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn load(model_dir: &Path, data: &Path) -> Result<Vec<Item>> {
+pub(crate) fn load(model_dir: &Path, data: &Path, smoothing: f64) -> Result<Vec<Item>> {
     let tokenizer = model_dir.join("tokenizer");
-    let special = tokenizer.join("tokenizer_config.json");
+    let special = crate::model::tokenizer_config(model_dir)?;
     let enc = Encoder {
+        smoothing,
         config: LayaConfig::load(model_dir.join("rl_agent_config.json"))?,
         tokenizer: HfTokenizer::from_file_with_config(
             tokenizer.join("tokenizer.json"),
-            special.try_exists()?.then_some(special.as_path()),
+            special.as_deref(),
         )?,
     };
     if is_csv(data) {
@@ -542,6 +558,15 @@ pub(crate) fn load(model_dir: &Path, data: &Path) -> Result<Vec<Item>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn smoothing_distributes_mass_over_the_current_options() {
+        let mut target = [0.0, 0.75, 0.25];
+        smooth(&mut target, 0.0);
+        assert_eq!(target, [0.0, 0.75, 0.25]);
+        smooth(&mut target, 0.3);
+        assert_eq!(target, [0.1, 0.625, 0.275]);
+    }
 
     #[test]
     fn csv_preserves_quoted_text_and_multiline_records() {
@@ -619,7 +644,7 @@ mod tests {
     fn examples_use_model_markers_in_canonical_order() {
         let model = std::env::var_os("VEYA_TEST_MODEL").expect("set VEYA_TEST_MODEL");
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
-        let items = load(Path::new(&model), &root.join("train.jsonl")).unwrap();
+        let items = load(Path::new(&model), &root.join("train.jsonl"), 0.0).unwrap();
         assert_eq!(items.len(), 6);
         assert_eq!(
             items.iter().map(|item| item.qtype).collect::<Vec<_>>(),
@@ -627,7 +652,9 @@ mod tests {
         );
         let tokenizer = HfTokenizer::from_file_with_config(
             Path::new(&model).join("tokenizer/tokenizer.json"),
-            None,
+            crate::model::tokenizer_config(Path::new(&model))
+                .unwrap()
+                .as_deref(),
         )
         .unwrap();
         for item in &items {

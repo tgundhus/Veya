@@ -35,10 +35,43 @@ file formats and cannot establish deployment quality.
 Pass the output directory as `--model` to the
 [Veya worker](../../veya-rust/PROTOCOL.md). Keep `scorer.bin` beside
 `model.onnx` and `model.onnx.data`. The inference graph needs both sidecars.
-To resume, pass the same directory to the trainer and choose a fresh
-`--output`. Keep `training.json`, `model.train.onnx` and `fit.json` for this
-purpose. The optimizer takes stateless full-batch steps. The cumulative epoch
-count determines the noise seed for the next RLCD update.
+The trainer preserves optional special-token settings in
+`tokenizer/tokenizer_config.json`. Like the worker, it checks the tokenizer
+directory first and then the model root.
+
+## Select a checkpoint and resume training
+
+By default, validation measures the input and output models without affecting
+optimization. Add `--patience 2` to score the held-out set at every accepted
+step. After two consecutive steps without a strictly lower validation loss,
+training stops. The trainer restores the best validation weights even when
+the epoch limit ends training first. If the original model was best, no new
+checkpoint is published. Keep a separate test set to evaluate the winner.
+
+The report starts `validation_cross_entropy` with the baseline and includes
+every accepted step in this mode. `steps_evaluated` counts evaluated updates.
+`updates` identifies the selected step. `epochs_completed` counts only updates
+retained in the saved model. Validation data used for calibration is scored
+again with those same saved weights.
+
+To continue the first example for up to two additional steps, keep
+`training.json`, `model.train.onnx` and `fit.json` alongside the model.
+
+```powershell
+cargo run --release --locked --offline --manifest-path tools/train/Cargo.toml -- --resume --model .\models\tuned --runtime $env:ORT_DYLIB_PATH --data tools/train/examples/train.jsonl --validation tools/train/examples/heldout.jsonl --epochs 2 --output .\models\continued
+```
+
+`--resume` restores the loss, learning rate, thread count, smoothing, seed
+and patience. Omit those options on the resume command. An aggregate SHA-256
+fingerprint in `fit.json` checks the selected projection, epoch, settings,
+ordered training features, targets and validation split. Keep the same runtime
+and tool versions because even small differences in extracted features can
+invalidate this check. The fingerprint detects accidental mixing of runs.
+It cannot vouch for an untrusted model.
+
+To start a new optimization run from older trainer output or to change the
+data or hyperparameters, omit `--resume`. The trainer uses the provided
+settings and starts counting from the checkpoint's saved epoch.
 
 ## Data
 
@@ -66,6 +99,13 @@ labels in the same order. Use JSONL to supply explicit criteria.
   example, a log and spherical scoring rule and an ordinal ranked-probability
   reward. The trainer normalizes advantages per example. The exact noise
   schedule differs from full-model training.
+- `--seed` sets the initial unsigned 64-bit RLCD seed. It defaults to zero.
+  Each step adds the cumulative epoch index to the seed, wrapping at 64 bits.
+  Strict resume restarts from the selected step.
+- `--label-smoothing` accepts a fraction from zero (the default) up to but
+  excluding one. It mixes that fraction of uniform probability into expected
+  training labels, including CSV. Gold probabilities, teacher observations
+  and validation labels keep their original values.
 - The in-memory frozen feature cache is limited to 512 MiB across both
   datasets. Use small, representative datasets. Raw inputs and labels
   stay local. The trainer does not write a feature cache to disk.

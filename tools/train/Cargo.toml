@@ -12,4 +12,5 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 rand = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
 tempfile = "3.27"

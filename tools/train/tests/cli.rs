@@ -15,9 +15,34 @@ fn command_explains_required_artifacts() {
         "--output",
         "--training",
         "--share-frozen",
+        "--patience",
+        "--resume",
+        "--seed",
+        "--label-smoothing",
     ] {
         assert!(text.contains(flag));
     }
+}
+
+#[test]
+fn invalid_resume_fails_before_loading_runtime_or_writing_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("model");
+    let out = tmp.path().join("result");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("fit.json"), r#"{"epochs_completed":2}"#).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_veya-train"))
+        .args(["--resume", "--model"])
+        .arg(&source)
+        .args(["--data", "train.jsonl", "--runtime"])
+        .arg(std::env::current_exe().unwrap())
+        .arg("--output")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("resume metadata"));
+    assert!(!out.exists());
 }
 
 #[test]
