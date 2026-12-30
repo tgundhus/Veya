@@ -41,10 +41,12 @@ of a longer document.
 
 ## Adapt a local model
 
-The [Rust tools](tools/README.md) export checkpoints, fine-tune the final
-scoring layer and fit temperatures from labeled predictions. The trainer
-keeps the encoder frozen. For a vocabulary or routing change, first try
-updating the caller's candidate descriptions and measuring the results.
+For a vocabulary or routing change, first try updating the caller's
+candidate descriptions and measuring the results. To adapt the model,
+[tune the final scoring layer](tools/train/README.md) or
+[train the encoder and decision head together](tools/finetune/README.md).
+The [Rust tools](tools/README.md) also export checkpoints and fit
+temperatures from labeled predictions.
 
 ## Project guides
 

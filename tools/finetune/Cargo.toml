@@ -1,0 +1,18 @@
+[package]
+name = "veya-finetune"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Local full-encoder training for sequential Veya checkpoints"
+
+[workspace]
+
+[features]
+cuda = ["candle-core/cuda"]
+
+[dependencies]
+candle-core = { version = "=0.11.1", default-features = false }
+veya-train = { path = "../train" }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+tempfile = "3.27"
