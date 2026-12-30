@@ -16,11 +16,12 @@ fn fixture(root: &Path) -> Result<Options> {
     fs::write(checkpoint.join("encoder/config.json"), config.to_string())?;
     fs::write(
         checkpoint.join("rl_agent_config.json"),
-        r#"{"head_layers":1,"max_len":32}"#,
+        r#"{ "head_layers":1,"max_len":32, "temperature":[1.6369030475616455,1.25,2],
+            "temperature_by_options":{"choice:11+":0.10058280825614929} }"#,
     )?;
     fs::write(
         checkpoint.join("tokenizer/tokenizer.json"),
-        r#"{"model":{}}"#,
+        r#"{"model":{"type":"BPE","vocab":{"test":0,"other":6},"merges":[]},"added_tokens":[{"id":7}]}"#,
     )?;
     let mut header = json!({});
     let mut data = Vec::new();
@@ -103,6 +104,10 @@ fn produces_shared_trainable_graph_and_quantized_copy() -> Result<()> {
         fs::read(opts.output.join("rl_agent_config.json"))?,
         fs::read(opts.checkpoint.join("rl_agent_config.json"))?
     );
+    assert_eq!(
+        fs::read(opts.output.join("tokenizer/tokenizer.json"))?,
+        fs::read(opts.checkpoint.join("tokenizer/tokenizer.json"))?
+    );
     let (meta, _) = config(&opts.output.join("training.json"))?;
     let scorer = fs::read(opts.output.join("scorer.bin"))?;
     assert_eq!(meta["hidden_size"], 4);
@@ -135,6 +140,52 @@ fn unsupported_layout_leaves_no_partial_output() -> Result<()> {
     assert!(export(&options).is_err());
     assert!(!options.output.exists());
     Ok(())
+}
+
+#[test]
+fn invalid_decision_config_never_publishes_a_graph() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let options = fixture(tmp.path())?;
+    for (field, value) in [
+        ("temperature", json!([1.0, 2.0])),
+        ("temperature_by_options", json!([])),
+        ("max_len", json!(-1)),
+        ("head_max_len", json!(false)),
+        ("head_layers", json!("1")),
+        ("choice_adapter_width", json!(1)),
+    ] {
+        let mut cfg = json!({"head_layers":1});
+        cfg[field] = value;
+        fs::write(
+            options.checkpoint.join("rl_agent_config.json"),
+            cfg.to_string(),
+        )?;
+        assert!(export(&options).is_err(), "{field}");
+        assert!(!options.output.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn checks_vocabulary_and_special_tokens_against_encoder() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let options = fixture(tmp.path())?;
+    let path = options.checkpoint.join("tokenizer/tokenizer.json");
+    for tokenizer in [
+        r#"{"model":{"vocab":{}}}"#,
+        r#"{"model":{"vocab":{"bad":8}}}"#,
+        r#"{"model":{"vocab":{"ok":1}},"added_tokens":[{"id":8}]}"#,
+        r#"{"model":{"vocab":{"ok":1}}} {}"#,
+    ] {
+        fs::write(&path, tokenizer)?;
+        assert!(export(&options).is_err());
+        assert!(!options.output.exists());
+    }
+    fs::write(
+        path,
+        r#"{"model":{"type":"Unigram","vocab":[["a",0.0],["b",-1.0]]}}"#,
+    )?;
+    export(&options)
 }
 
 #[test]

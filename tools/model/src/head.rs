@@ -16,7 +16,7 @@ struct Config {
     score: bool,
 }
 
-fn setting(cfg: &Value, key: &str, default: i64, max: i64) -> Result<i64> {
+pub(super) fn setting(cfg: &Value, key: &str, default: i64, max: i64) -> Result<i64> {
     match cfg.get(key) {
         None => Ok(default),
         Some(value) => value

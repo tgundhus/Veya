@@ -28,9 +28,15 @@ and `--int8`, the final linear scorer remains FP32. The training graph emits
 one hidden vector per marker, including masked markers. Exclude masked
 markers from the loss.
 
-The exporter rejects other encoder families, parallel option layouts, unexpected
-weights and unsupported data types. It never downloads models or runs code from
-a checkpoint. Runtime-dependent tests use the absolute `ORT_DYLIB_PATH` of a
+The exporter accepts sequential ModernBERT weights and rejects parallel option
+layouts. It checks tensor dimensions, calibration settings and token IDs against
+the embedding table. Tokenizer validation streams over the vocabulary and added
+tokens. The original tokenizer and decision configuration are copied byte for
+byte. The limits are 1 MiB per configuration, 16 MiB for the SafeTensors header
+and 128 MiB for the tokenizer.
+
+The exporter never downloads models or runs code from a checkpoint.
+Runtime-dependent tests use the absolute `ORT_DYLIB_PATH` of a
 local ONNX Runtime CPU library supporting API 27.
 
 ```sh

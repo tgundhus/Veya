@@ -1263,6 +1263,7 @@ dependencies = [
  "half",
  "ort",
  "safetensors",
+ "serde",
  "serde_json",
  "tempfile",
 ]

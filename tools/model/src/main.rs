@@ -5,6 +5,7 @@ mod head;
 mod onnx;
 #[cfg(test)]
 mod tests;
+mod tokenizer;
 mod weights;
 
 use serde_json::Value;
@@ -103,6 +104,36 @@ fn validate(model: &Weights, encoder: &Value, cfg: &Value) -> Result<u64> {
     {
         return Err("only sequential checkpoint layouts are supported".into());
     }
+    for key in ["max_len", "head_max_len"] {
+        if cfg
+            .get(key)
+            .is_some_and(|v| !matches!(v.as_u64(), Some(1..)))
+        {
+            return Err(format!("{key} must be a positive integer").into());
+        }
+    }
+    // Preserve valid calibration data exactly, including legacy temperatures
+    // below the runtime clamp. Reject invalid containers before exporting.
+    let temperature = |value: &Value| {
+        value
+            .as_f64()
+            .or_else(|| value.as_str()?.trim().parse().ok())
+            .is_some_and(|t| t.is_finite() && t > 0.0)
+    };
+    if let Some(base) = cfg.get("temperature")
+        && !base
+            .as_array()
+            .is_some_and(|v| v.len() == 3 && v.iter().all(temperature))
+    {
+        return Err("temperature needs three positive finite values".into());
+    }
+    if let Some(by_options) = cfg.get("temperature_by_options")
+        && !by_options
+            .as_object()
+            .is_some_and(|v| v.values().all(temperature))
+    {
+        return Err("invalid temperature_by_options map".into());
+    }
     let number = |key: &str, limit: usize| -> Result<usize> {
         encoder[key]
             .as_u64()
@@ -119,36 +150,56 @@ fn validate(model: &Weights, encoder: &Value, cfg: &Value) -> Result<u64> {
         }
         Ok(())
     };
+    let norm = |prefix: &str, bias: bool| -> Result<()> {
+        check(&format!("{prefix}.weight"), &[h])?;
+        if bias {
+            check(&format!("{prefix}.bias"), &[h])?;
+        }
+        Ok(())
+    };
     check(
         "encoder.embeddings.tok_embeddings.weight",
         &[number("vocab_size", 1 << 24)?, h],
     )?;
-    check("encoder.embeddings.norm.weight", &[h])?;
-    check("encoder.final_norm.weight", &[h])?;
+    let norm_bias = encoder["norm_bias"] == true;
+    norm("encoder.embeddings.norm", norm_bias)?;
+    norm("encoder.final_norm", norm_bias)?;
     for i in 0..layers {
         let p = format!("encoder.layers.{i}");
         check(&format!("{p}.attn.Wqkv.weight"), &[3 * h, h])?;
         check(&format!("{p}.attn.Wo.weight"), &[h, h])?;
         check(&format!("{p}.mlp.Wi.weight"), &[2 * intermediate, h])?;
         check(&format!("{p}.mlp.Wo.weight"), &[h, intermediate])?;
-        check(&format!("{p}.mlp_norm.weight"), &[h])?;
+        norm(&format!("{p}.mlp_norm"), norm_bias)?;
         if i > 0 {
-            check(&format!("{p}.attn_norm.weight"), &[h])?;
+            norm(&format!("{p}.attn_norm"), norm_bias)?;
         }
     }
-    let head_layers = cfg["head_layers"].as_u64().unwrap_or(2);
-    if head_layers > 128 {
-        return Err("invalid number of decision layers".into());
-    }
+    let head_layers = head::setting(cfg, "head_layers", 2, 128)?;
+    let choice = head::setting(cfg, "choice_adapter_width", 0, 1024)? as usize;
+    let score = head::setting(cfg, "score_adapter_width", 0, 1024)? as usize;
     for i in 0..head_layers {
         let p = format!("head.layers.{i}");
+        norm(&format!("{p}.norm1"), true)?;
+        norm(&format!("{p}.norm2"), true)?;
         check(&format!("{p}.self_attn.in_proj_weight"), &[3 * h, h])?;
         check(&format!("{p}.self_attn.out_proj.weight"), &[h, h])?;
         check(&format!("{p}.linear1.weight"), &[4 * h, h])?;
         check(&format!("{p}.linear2.weight"), &[h, 4 * h])?;
+        for (kind, width) in [("choice", choice), ("score", score)] {
+            if width > 0 {
+                let a = format!("{kind}_adapters.{i}");
+                norm(&format!("{a}.0"), true)?;
+                check(&format!("{a}.1.weight"), &[width, h])?;
+                check(&format!("{a}.3.weight"), &[h, width])?;
+            }
+        }
     }
     check("type_emb.weight", &[3, h])?;
+    norm("scorer.0", true)?;
     check("scorer.1.weight", &[h, h])?;
+    check("scorer.3.weight", &[1, h])?;
+    check("scorer.3.bias", &[1])?;
     check("act_head.0.weight", &[256, h + 4])?;
     check("act_head.2.weight", &[2, 256])?;
     if model.has("temperature") {
@@ -175,19 +226,11 @@ fn export(options: &Options) -> Result<()> {
     let hidden = validate(&model, &encoder, &cfg)?;
     fs::create_dir(out.join("tokenizer"))?;
     let tokenizer = "tokenizer/tokenizer.json";
-    let mut raw = Vec::new();
-    const MAX_TOKENIZER: u64 = 128 << 20;
-    fs::File::open(root.join(tokenizer))?
-        .take(MAX_TOKENIZER + 1)
-        .read_to_end(&mut raw)?;
-    if raw.len() > MAX_TOKENIZER as usize {
-        return Err("tokenizer exceeds 128 MiB".into());
-    }
-    serde_json::from_slice::<serde_json::Value>(&raw)?
-        .get("model")
-        .filter(|m| m.is_object())
-        .ok_or("tokenizer is missing the model")?;
-    fs::write(out.join(tokenizer), raw)?;
+    tokenizer::copy(
+        &root.join(tokenizer),
+        &out.join(tokenizer),
+        model.shape("encoder.embeddings.tok_embeddings.weight")?[0],
+    )?;
     // Preserve the validated calibration values exactly. Re-serialization can
     // round temperatures or reorder keys depending on workspace features.
     fs::write(out.join("rl_agent_config.json"), config_bytes)?;

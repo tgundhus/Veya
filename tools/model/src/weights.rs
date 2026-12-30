@@ -245,11 +245,6 @@ impl Weights {
                 return Err(format!("unexpected checkpoint weight {name}").into());
             }
         }
-        if self.shape("scorer.3.weight")? != [1, hidden as usize]
-            || self.shape("scorer.3.bias")? != [1]
-        {
-            return Err("unexpected scorer dimensions".into());
-        }
         self.data.finish()?;
         if let Some(sink) = self.scorer {
             sink.finish()?;
