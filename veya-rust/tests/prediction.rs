@@ -241,6 +241,7 @@ fn real_english_export() -> Result<(), Error> {
     );
     assert!(engine.decide_batch(&states[..1], &schema, &batch_options)?[0]["priority"].is_null());
     check_replayed_threshold(&engine, &states[0])?;
+    check_single_row_hooks(&engine)?;
 
     assert!(
         engine
@@ -301,5 +302,46 @@ fn check_replayed_threshold(engine: &Engine, state: &Value) -> Result<(), Error>
         engine.predict_long(state.clone(), &questions, &LongOptions::new().hooks(hooks)),
         Err(Error::InvalidOutput)
     ));
+    Ok(())
+}
+
+fn check_single_row_hooks(engine: &Engine) -> Result<(), Error> {
+    let schema = json!({"properties":{"urgent":{"type":"boolean"}}});
+    let questions = laya::questions_from_json_schema(&schema)?;
+    let state = "Please help urgently.";
+    let current = engine.predict(state, &questions)?;
+    let unrelated = engine.predict("This can wait.", &questions)?;
+    for extra in [false, true] {
+        let cached = current.clone();
+        let other = unrelated.clone();
+        let hooks = CallHooks::new()
+            .on_predict_start(move |ctx| ctx.skip(vec![cached.clone()]))
+            .on_predict_end(move |ctx| {
+                let rows = ctx.results.as_mut().unwrap();
+                if extra {
+                    rows.insert(0, other.clone());
+                } else {
+                    rows.clear();
+                }
+                Ok(())
+            });
+        let options = PredictOptions::new().hooks(hooks);
+        assert!(matches!(
+            engine.predict_with_options(state, &questions, &options),
+            Err(Error::InvalidOutput)
+        ));
+        assert!(matches!(
+            engine.predict_independent(state, &questions, &options),
+            Err(Error::InvalidOutput)
+        ));
+        assert!(matches!(
+            engine.decide_with_options(state, &schema, &options),
+            Err(Error::InvalidOutput)
+        ));
+        assert!(matches!(
+            engine.decide_independent(state, &schema, &options),
+            Err(Error::InvalidOutput)
+        ));
+    }
     Ok(())
 }

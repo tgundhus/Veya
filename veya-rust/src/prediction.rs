@@ -147,6 +147,15 @@ fn validate(result: &Prediction, questions: &QuestionSet) -> Result<(), Error> {
     Ok(())
 }
 
+fn single_batch_options(options: &PredictOptions) -> BatchOptions {
+    let mut batch = BatchOptions::new().hooks(options.hooks.clone());
+    batch.lang.clone_from(&options.lang);
+    batch.min_confidence.clone_from(&options.min_confidence);
+    batch.max_len = options.max_len;
+    batch.head_max_len = options.head_max_len;
+    batch
+}
+
 fn threshold(answer: &Answer, gate: &MinConfidence) -> f64 {
     match gate {
         MinConfidence::Scalar(minimum) => *minimum,
@@ -214,9 +223,11 @@ impl Engine {
         questions: &QuestionSet,
         options: &PredictOptions,
     ) -> Result<Prediction, Error> {
-        let result = self.0.predict_with_options(state, questions, options)?;
-        validate(&result, questions)?;
-        Ok(result)
+        // Laya's single-state API keeps only the first post-hook row.
+        // Check the complete response before associating it with this state.
+        self.validated_batch(&[state], questions, &single_batch_options(options))?
+            .pop()
+            .ok_or(Error::InvalidOutput)
     }
 
     fn validated_batch(
@@ -263,7 +274,8 @@ impl Engine {
 
     /// Like [`Self::predict`] with optional language calibration, confidence gates and hooks.
     /// A gated answer retains its scores. Check [`Answer::low_confidence`] before using it.
-    /// A hook returning gate metadata inconsistent with this call produces [`Error::InvalidOutput`].
+    /// Hooks must return exactly one row with this call's gate metadata.
+    /// Missing or extra rows and stale gates produce [`Error::InvalidOutput`].
     pub fn predict_with_options(
         &self,
         state: impl Into<Value>,

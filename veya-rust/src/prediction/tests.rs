@@ -3,6 +3,32 @@ use laya::{ActionInfo, NoulAnswer, ScoreAnswer, Usage};
 use serde_json::json;
 
 #[test]
+fn one_state_keeps_every_prediction_option() {
+    let options = PredictOptions::new()
+        .lang("nb-NO")
+        .max_len(224)
+        .head_max_len(96)
+        .min_confidence(MinConfidence::map([("choice:2", 0.85), ("default", 0.6)]).unwrap())
+        .hooks(
+            laya::CallHooks::new()
+                .on_predict_start(|_| Ok(()))
+                .on_predict_end(|_| Ok(()))
+                .hooks_raise(true)
+                .hooks_timeout(3.0),
+        );
+    let batch = single_batch_options(&options);
+    assert_eq!(batch.lang, options.lang);
+    assert_eq!(batch.max_len, options.max_len);
+    assert_eq!(batch.head_max_len, options.head_max_len);
+    assert_eq!(batch.min_confidence, options.min_confidence);
+    assert_eq!(batch.hooks, options.hooks);
+    assert_eq!(
+        single_batch_options(&PredictOptions::new()),
+        BatchOptions::new()
+    );
+}
+
+#[test]
 fn validates_rounded_distributions_and_ordered_scores() {
     let question = Question::score("Priority", ["low", "normal", "high"]).unwrap();
     let answer = |score, probabilities| {
