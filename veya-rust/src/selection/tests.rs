@@ -184,6 +184,29 @@ fn canonical_groups_and_singleton_reverse() {
 }
 
 #[test]
+fn rendered_collisions_are_rejected_before_grouping() {
+    let policy = ChoicePolicy {
+        group_size: 1,
+        ..Default::default()
+    };
+    for catalog in [
+        vec![("owner", "Johan"), ("owner: Johan", "")],
+        vec![("A", "B: C"), ("A: B", "C")],
+        vec![("other: none of these", "")],
+    ] {
+        assert!(matches!(
+            policy.prepare("?", &catalog),
+            Err(Error::InvalidChoice(_))
+        ));
+    }
+    assert!(
+        policy
+            .prepare("?", &[("owner: Johan", "work"), ("owner", "Johan")])
+            .is_ok()
+    );
+}
+
+#[test]
 fn one_pass_can_preserve_caller_order() {
     let p = catalog(&ChoicePolicy {
         canonical_order: false,
@@ -216,6 +239,9 @@ fn score_and_margin_guards() {
     assert_eq!(check(answer("a", [0.6, 0.4, 0.0], 0.9)), LowMargin);
     assert_eq!(check(answer("other", [0.5, 0.0, 0.5], 0.9)), LowMargin);
     assert_eq!(check(answer("other", [0.1, 0.1, 0.8], 0.9)), NoMatch);
+    let stale =
+        answer("a", [0.8, 0.1, 0.1], 0.8).with_gate_verdict(false, Some("passed"), Some(0.9));
+    assert_eq!(check(stale), LowConfidence);
 }
 
 #[test]

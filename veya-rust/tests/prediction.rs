@@ -107,6 +107,28 @@ fn real_english_export() -> Result<(), Error> {
         engine.decide_with_options(states[0].clone(), &schema, &options)?["priority"].is_null()
     );
 
+    // A hook replaying a prior ungated response must not re-enable a field
+    // rejected by this call's threshold.
+    let replay = engine.predict(
+        states[0].clone(),
+        &laya::questions_from_json_schema(&schema)?,
+    )?;
+    assert!(!replay["priority"].low_confidence());
+    assert!(replay["priority"].answer_confidence() < 1.0);
+    let hooks = veya_core::hooks::CallHooks::new().on_predict_end(move |ctx| {
+        ctx.results = Some(vec![replay.clone()]);
+        Ok(())
+    });
+    let gated_options = options.hooks(hooks.clone());
+    let batch_options = BatchOptions::new()
+        .min_confidence(MinConfidence::scalar(1.0)?)
+        .hooks(hooks);
+    assert!(
+        engine.decide_with_options(states[0].clone(), &schema, &gated_options)?["priority"]
+            .is_null()
+    );
+    assert!(engine.decide_batch(&states[..1], &schema, &batch_options)?[0]["priority"].is_null());
+
     assert!(
         engine
             .predict_batch(&[], &questions, &BatchOptions::new())?

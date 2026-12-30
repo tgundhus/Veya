@@ -16,7 +16,12 @@ fn validates_rounded_distributions_and_ordered_scores() {
         ))
     };
     assert!(valid_answer(&question, &answer(1.0, vec![0.3333; 3])));
+    let mut swapped = answer(1.0, vec![0.3333; 3]);
+    if let Answer::Score(score) = &mut swapped {
+        score.legend.swap(0, 2);
+    }
     for bad in [
+        swapped,
         answer(1.0, vec![0.2, 0.8]),
         answer(2.0, vec![0.1, 0.8, 0.1]),
         answer(1.0, vec![0.1, 0.81, 0.1]),
@@ -25,6 +30,20 @@ fn validates_rounded_distributions_and_ordered_scores() {
     ] {
         assert!(!valid_answer(&question, &bad));
     }
+}
+
+#[test]
+fn structured_score_levels_use_the_engine_rendering() {
+    let question = Question::score("Risk", [json!({"level": 1}), json!({"level": 2})]).unwrap();
+    let answer = Answer::Score(ScoreAnswer::new(
+        0.9,
+        vec![json!(r#"{"level": 1}"#), json!(r#"{"level": 2}"#)],
+        vec![0.1, 0.9],
+        0.6,
+        0.9,
+        ActionInfo::default(),
+    ));
+    assert!(valid_answer(&question, &answer));
 }
 
 #[test]
@@ -68,16 +87,42 @@ fn schema_projection_keeps_threshold_abstentions_and_refuses_partial_rows() {
         Usage::default(),
     );
     assert_eq!(
-        project(&result, &schema).unwrap().get("urgent"),
+        project(&result, &schema, None).unwrap().get("urgent"),
         Some(&Value::Null)
     );
     let wrong = json!({"properties":{"color":{"enum":["blue", "red"]}}});
     assert!(matches!(
-        project(&result, &wrong),
+        project(&result, &wrong, None),
         Err(Error::InvalidOutput)
     ));
     assert!(matches!(
-        project(&result, &json!({})),
+        project(&result, &json!({}), None),
         Err(Error::InvalidInput)
     ));
+}
+
+#[test]
+fn schema_projection_checks_the_final_answer_against_the_requested_gate() {
+    let schema = json!({"type":"object", "properties":{"urgent":{"type":"boolean"}}});
+    let answer = Answer::Noul(NoulAnswer::new(0.6, 0.6, 0.6, ActionInfo::default()));
+    let field = |a, gate: Option<MinConfidence>| {
+        let row = Prediction::new(
+            "test",
+            vec!["urgent".into()],
+            [("urgent".into(), a)].into(),
+            Usage::default(),
+        );
+        project(&row, &schema, gate.as_ref())
+            .unwrap()
+            .remove("urgent")
+            .unwrap()
+    };
+    assert_eq!(field(answer.clone(), None), Value::Bool(true));
+    let by_bucket = MinConfidence::map([("noul:2", 0.6), ("default", 0.9)]).unwrap();
+    assert_eq!(field(answer.clone(), Some(by_bucket)), Value::Bool(true));
+    let by_default = MinConfidence::map([("default", 0.9)]).unwrap();
+    assert!(field(answer.clone(), Some(by_default)).is_null());
+    assert!(field(answer.clone(), Some(MinConfidence::scalar(0.7).unwrap())).is_null());
+    let missing = answer.with_gate_verdict(false, Some("unevaluated"), Some(0.5));
+    assert!(field(missing, None).is_null());
 }

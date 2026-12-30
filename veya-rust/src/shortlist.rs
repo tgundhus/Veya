@@ -12,6 +12,7 @@ use laya::{LayaError, LayaPredictor};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::selection::check_catalog;
 use crate::{Engine, Error, Prediction, QuestionSet};
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -28,18 +29,6 @@ pub struct Tournament {
     pub labels: Vec<String>,
     pub n: usize,
     pub rounds: usize,
-}
-
-fn check_catalog(options: &[(&str, &str)]) -> Result<(), Error> {
-    let mut labels = HashSet::with_capacity(options.len());
-    if options.is_empty()
-        || options
-            .iter()
-            .any(|&(label, _)| label.trim().is_empty() || !labels.insert(label))
-    {
-        return Err(Error::InvalidChoice("provide unique nonblank labels"));
-    }
-    Ok(())
 }
 
 fn words(text: &str) -> impl Iterator<Item = String> + '_ {
@@ -60,7 +49,7 @@ pub fn shortlist_choice(
     if k == 0 {
         return Err(Error::InvalidChoice("k must be positive"));
     }
-    check_catalog(options)?;
+    check_catalog(options, None)?;
     let n = options.len();
     if k >= n {
         return Ok(Shortlist {
@@ -111,7 +100,7 @@ pub fn tournament<'a>(
     if group_size < 2 {
         return Err(Error::InvalidChoice("group size must be at least two"));
     }
-    check_catalog(options)?;
+    check_catalog(options, None)?;
     let mut remaining = options.to_vec();
     let mut rounds = 0;
     while remaining.len() > group_size {

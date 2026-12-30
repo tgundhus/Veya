@@ -1,12 +1,12 @@
 //! Validate each row before returning results or projecting a JSON schema.
 //! A batch is all-or-nothing so callers cannot associate a result with the wrong state.
 
-use laya::{ChoiceAnswer, StateUsage, answers_to_json, questions_from_json_schema};
+use laya::{ChoiceAnswer, PythonJson, StateUsage, answers_to_json, questions_from_json_schema};
 use serde_json::{Map, Value};
 
 use crate::{
-    Answer, BatchOptions, Engine, Error, LongOptions, PredictOptions, Prediction, Question,
-    QuestionSet,
+    Answer, BatchOptions, Engine, Error, LongOptions, MinConfidence, PredictOptions, Prediction,
+    Question, QuestionSet,
 };
 
 #[cfg(test)]
@@ -48,6 +48,28 @@ fn valid_confidence(answer: &Answer) -> bool {
     probability(answer.confidence())
         && probability(answer.answer_confidence())
         && probability(answer.action().act_probability)
+        && answer.abstention_threshold().is_none_or(probability)
+}
+
+pub(crate) fn abstains(answer: &Answer) -> bool {
+    answer.low_confidence()
+        || answer
+            .abstention()
+            .is_some_and(|gate| gate != laya::confidence::GATE_PASSED)
+        || answer
+            .abstention_threshold()
+            .is_some_and(|minimum| answer.answer_confidence() < minimum)
+}
+
+fn level_matches(level: &Value, legend: &Value) -> bool {
+    // Laya renders structured scale levels to text before returning the legend.
+    if level.is_string() {
+        level == legend
+    } else {
+        legend
+            .as_str()
+            .is_some_and(|text| text == PythonJson::criterion(level))
+    }
 }
 
 pub(crate) fn checked_choice<'a>(
@@ -79,6 +101,11 @@ fn valid_answer(question: &Question, answer: &Answer) -> bool {
             if !valid_confidence(answer)
                 || s.probabilities.len() != n
                 || s.legend.len() != n
+                || !q
+                    .levels()
+                    .iter()
+                    .zip(&s.legend)
+                    .all(|(level, legend)| level_matches(level, legend))
                 || !(0.0..=(n - 1) as f64).contains(&s.score)
                 || distribution(s.probabilities.iter().copied()).is_none()
             {
@@ -120,10 +147,30 @@ fn validate(result: &Prediction, questions: &QuestionSet) -> Result<(), Error> {
     Ok(())
 }
 
-fn project(result: &Prediction, schema: &Value) -> Result<Map<String, Value>, Error> {
-    let values = answers_to_json(result, schema)?;
+fn project(
+    result: &Prediction,
+    schema: &Value,
+    gate: Option<&MinConfidence>,
+) -> Result<Map<String, Value>, Error> {
+    let mut values = answers_to_json(result, schema)?;
     if values.len() != result.len() {
         return Err(Error::InvalidOutput);
+    }
+    // End hooks run after the predictor sets its flags and can replace an
+    // answer. Apply the caller's threshold to the actual value being projected.
+    for (id, value) in &mut values {
+        let answer = result.get(id).ok_or(Error::InvalidOutput)?;
+        let minimum = match gate {
+            Some(MinConfidence::Scalar(minimum)) => Some(minimum),
+            Some(MinConfidence::Map(map)) => answer
+                .option_bucket()
+                .and_then(|key| map.get(&key))
+                .or_else(|| map.get(laya::confidence::DEFAULT_BUCKET_KEY)),
+            None => None,
+        };
+        if abstains(answer) || minimum.is_some_and(|&min| answer.answer_confidence() < min) {
+            *value = Value::Null;
+        }
     }
     Ok(values)
 }
@@ -203,6 +250,7 @@ impl Engine {
         project(
             &self.predict_with_options(state, &questions, options)?,
             schema,
+            options.min_confidence.as_ref(),
         )
     }
 
@@ -216,7 +264,7 @@ impl Engine {
         let questions = questions_from_json_schema(schema)?;
         self.predict_batch(states, &questions, options)?
             .iter()
-            .map(|result| project(result, schema))
+            .map(|result| project(result, schema, options.min_confidence.as_ref()))
             .collect()
     }
 }

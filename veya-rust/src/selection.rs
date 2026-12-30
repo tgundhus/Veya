@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use laya::{Answer, LayaConfig, LayaError, LayaResult, Question, QuestionSet};
 use serde::Serialize;
 
-use crate::prediction::{checked_choice, probability, truncated};
+use crate::prediction::{abstains, checked_choice, probability, truncated};
 use crate::{Error, InputLimit};
 
 #[cfg(test)]
@@ -69,29 +69,59 @@ pub struct PreparedChoice {
     reversed: Vec<QuestionSet>,
 }
 
+pub(crate) fn check_catalog(
+    options: &[(&str, &str)],
+    fallback: Option<(&str, &str)>,
+) -> Result<(), Error> {
+    if options.is_empty() {
+        return Err(Error::InvalidChoice("provide a nonempty catalog"));
+    }
+    let candidates = options.iter().copied().chain(fallback);
+    let mut labels = HashSet::with_capacity(options.len());
+    let mut contains_separator = false;
+    for (label, _) in candidates.clone() {
+        if label.trim().is_empty() || !labels.insert(label) {
+            return Err(Error::InvalidChoice(
+                "labels must be nonblank, unique and distinct from the fallback",
+            ));
+        }
+        contains_separator |= label.contains(": ");
+    }
+    // Laya renders a described option as "label: description". Different labels
+    // can render identically across groups where per-question checks cannot see
+    // the collision. Simple labels are unambiguous and need no string copies.
+    if contains_separator {
+        let mut rendered = HashSet::with_capacity(labels.len());
+        for (label, description) in candidates {
+            let text = if description.is_empty() {
+                label.to_owned()
+            } else {
+                format!("{label}: {description}")
+            };
+            if !rendered.insert(text) {
+                return Err(Error::InvalidChoice("option texts must be distinct"));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl ChoicePolicy {
     pub fn prepare(
         &self,
         instructions: &str,
         options: &[(&str, &str)],
     ) -> Result<PreparedChoice, Error> {
-        if self.group_size == 0 || options.is_empty() || self.fallback_label.trim().is_empty() {
-            return Err(Error::InvalidChoice(
-                "expected a positive group size, candidates and a fallback label",
-            ));
+        if self.group_size == 0 {
+            return Err(Error::InvalidChoice("group size must be positive"));
         }
         if !probability(self.min_confidence) || !probability(self.min_margin) {
             return Err(Error::InvalidChoice("thresholds must be in [0, 1]"));
         }
-        let mut seen = HashSet::from([self.fallback_label.as_str()]);
-        if options
-            .iter()
-            .any(|&(label, _)| label.trim().is_empty() || !seen.insert(label))
-        {
-            return Err(Error::InvalidChoice(
-                "labels must be nonblank, unique and distinct from the fallback",
-            ));
-        }
+        check_catalog(
+            options,
+            Some((&self.fallback_label, &self.fallback_description)),
+        )?;
         let mut options = options.to_vec();
         if self.canonical_order {
             options.sort_unstable_by_key(|pair| pair.0);
@@ -142,7 +172,7 @@ impl PreparedChoice {
         if truncated(usage) {
             return Ok(Outcome::Truncated);
         }
-        let Some(answer) = result.get(ID).filter(|_| result.len() == 1) else {
+        let Some(answer) = result.get(ID).filter(|_| result.ids() == [ID]) else {
             return Ok(Outcome::InvalidOutput);
         };
         Ok(self.validate(questions, answer))
@@ -163,12 +193,7 @@ impl PreparedChoice {
             return Outcome::LowMargin;
         }
         let confidence = best.min(answer.answer_confidence());
-        if confidence < self.policy.min_confidence
-            || answer.low_confidence()
-            || answer
-                .abstention()
-                .is_some_and(|state| state != laya::confidence::GATE_PASSED)
-        {
+        if confidence < self.policy.min_confidence || abstains(answer) {
             return Outcome::LowConfidence;
         }
         Outcome::Selected {

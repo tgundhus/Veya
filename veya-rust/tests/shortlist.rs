@@ -106,6 +106,19 @@ fn invalid_rounds_never_advance() {
 }
 
 #[test]
+fn equivalent_renderings_cannot_be_resolved_by_elimination() {
+    let options = [("inbox", "work"), ("personal", ""), ("inbox: work", "")];
+    assert!(matches!(
+        shortlist_choice("work", "Where?", &options, 1),
+        Err(Error::InvalidChoice(_))
+    ));
+    assert!(matches!(
+        tournament(&options, 2, |_| panic!("ambiguous input reached the model")),
+        Err(Error::InvalidChoice(_))
+    ));
+}
+
+#[test]
 fn presets_keep_their_typed_question_contract() {
     let email = Presets::email(Some([("billing", "invoices"), ("support", "access")]));
     assert_eq!(
