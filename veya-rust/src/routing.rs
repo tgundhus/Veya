@@ -34,6 +34,9 @@ struct Evidence {
     english_only: bool,
     english_except_i_for: bool,
     distinctive: bool,
+    shared_noun: bool,
+    previous_i: bool,
+    today: bool,
     overlap: bool,
     strong_nordic: bool,
     unambiguous_english: bool,
@@ -44,16 +47,25 @@ struct Evidence {
 impl Evidence {
     fn add(&mut self, word: &str) -> bool {
         self.words += 1;
+        // In “i dag” the first word is a preposition, not an English pronoun.
+        // Only use this phrase to support an independent Nordic cue.
+        self.today |= self.previous_i && word == "dag";
+        self.previous_i = word == "i";
         // In Scandinavian sentences "to" means two, and "for" and "i" are common prepositions.
         self.strong_nordic |= matches!(
             word,
-            "jeg" | "ikke" | "hvorfor" | "hvordan" | "hvem" | "dette"
+            "jeg" | "ikke" | "hvorfor" | "hvordan" | "hvem" | "dette" | "skriv" | "skrive"
         );
         match word {
             "hva" | "noen" | "dere" | "gjør" | "gjøre" | "trenger" | "trengte" | "trengs"
             | "hjelp" | "hjelper" | "hjelpe" | "takk" | "åpne" | "åpnet" | "åpner" | "igjen"
             | "sjekk" | "sjekke" | "sjekker" | "skjønner" | "skjønne" | "fortell" | "fortelle"
-            | "spørsmål" => self.distinctive = true,
+            | "spørsmål" | "skriv" | "skrive" | "beskjed" | "meldinger" | "meldingen"
+            | "innboks" | "innboksen" | "kalenderen" | "avtaler" | "avtalen" => {
+                self.distinctive = true
+            }
+            // "Melding" is also an English word. Require another Nordic cue.
+            "melding" if !self.shared_noun => self.shared_noun = true,
             "jeg" | "ikke" | "hvor" | "hvorfor" | "hvordan" | "hvem" | "dette" | "skal"
             | "fordi" | "min" | "om" | "kommer" | "får" | "skulle" | "vi" => self.overlap = true,
             "kan" | "det" | "er" | "har" | "vil" | "og" | "som" | "til" | "med" | "meg" | "deg" => {
@@ -80,10 +92,11 @@ impl Evidence {
     }
 
     fn bokmal(&self, text: &str) -> bool {
-        if !self.distinctive || self.words < 2 {
+        let distinctive = self.distinctive || (self.shared_noun && self.hits >= 2);
+        if !distinctive || self.words < 2 {
             return false;
         }
-        if self.words < 4 {
+        if self.words < 4 || (self.distinctive && self.today) {
             return !self.english_except_i_for;
         }
         self.hits >= self.english + 2
@@ -184,6 +197,14 @@ mod tests {
             "Hva skjer?",
             "Takk for turen",
             "Sjekk beløpet",
+            "Skriv til Anna",
+            "Skriv til Anna i chatten",
+            "Send en melding til Anna",
+            "Vis kalenderen",
+            "Vis innboksen",
+            "Sjekk kalenderen i dag",
+            "Sjekk innboksen i dag",
+            "Vis kalenderen i dag",
             "Kan du hjelpe meg med dette?",
             "Jeg trenger en pause",
             "Jeg betalte to ganger for den samme bestillingen.",
@@ -209,6 +230,12 @@ mod tests {
             "",
             "123!",
             "Meg has arrived",
+            "I booked a meeting for Dag",
+            "What does kalenderen i dag mean?",
+            "Melding styles",
+            "Melding melding",
+            "The art of melding elements",
+            "Please review skriv@example.org",
             "My colleague Noe",
             "HVA status report",
             "HVA STATUS REPORT",

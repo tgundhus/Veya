@@ -102,7 +102,12 @@ fn check_predictions(exchange: &mut impl FnMut(&Value) -> Value) {
 #[test]
 #[ignore = "requires local English ONNX export and ONNX Runtime"]
 fn typed_requests_share_a_session_with_selection() {
-    let mut worker = Command::new(env!("CARGO_BIN_EXE_veya-worker"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_veya-worker"));
+    let multilingual = std::env::var_os("VEYA_TEST_MULTILINGUAL");
+    if let Some(path) = &multilingual {
+        command.arg("--multilingual").arg(path);
+    }
+    let mut worker = command
         .arg("--model")
         .arg(std::env::var_os("VEYA_TEST_MODEL").expect("set VEYA_TEST_MODEL"))
         .arg("--runtime")
@@ -208,6 +213,30 @@ fn typed_requests_share_a_session_with_selection() {
         let cached = exchange(&select);
         assert_eq!(cached["id"], 6);
         assert_eq!(cached["cached"], true);
+        let mut expected = first;
+        expected["id"] = json!(6);
+        expected["cached"] = json!(true);
+        assert_eq!(cached, expected);
+        let mut other = select.clone();
+        other["id"] = json!(14);
+        other["state"] = json!("Jeg trenger hjelp med dette.");
+        let mut routed = exchange(&other);
+        assert_eq!(routed["cached"], false);
+        assert_eq!(
+            routed["model"],
+            if multilingual.is_some() {
+                "multilingual"
+            } else {
+                "english"
+            }
+        );
+        routed["cached"] = json!(true);
+        routed["id"] = json!(15);
+        other["id"] = json!(15);
+        assert_eq!(exchange(&other), routed);
+        other["cache"] = json!(false);
+        other["id"] = json!(16);
+        assert_eq!(exchange(&other)["cached"], false);
         assert_eq!(
             exchange(&json!({"id":7,"op":"clear"})),
             json!({"id":7,"cleared":true})

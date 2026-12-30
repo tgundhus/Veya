@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Write};
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,9 @@ mod cli;
 mod graph;
 #[path = "worker/predict.rs"]
 mod predict;
+#[cfg(test)]
+#[path = "worker/session_tests.rs"]
+mod session_tests;
 
 const MAX_LINE: usize = 65_536;
 const MAX_ID: u64 = (1 << 53) - 1;
@@ -165,24 +168,69 @@ impl Request {
     }
 }
 
+struct CachedSelection {
+    key: [u8; 32],
+    model: &'static str,
+    decision: Decision,
+}
+
 #[derive(Default)]
-struct Cache(VecDeque<([u8; 32], Decision)>);
+struct Cache(VecDeque<CachedSelection>);
 
 impl Cache {
-    fn get(&mut self, key: &[u8; 32]) -> Option<Decision> {
-        let index = self.0.iter().position(|item| &item.0 == key)?;
+    fn get(&mut self, key: &[u8; 32]) -> Option<&CachedSelection> {
+        let index = self.0.iter().rposition(|item| &item.key == key)?;
         let entry = self.0.remove(index)?;
-        let result = entry.1.clone();
         self.0.push_back(entry);
-        Some(result)
+        self.0.back()
     }
 
-    fn add(&mut self, key: [u8; 32], result: Decision) {
+    fn add(&mut self, key: [u8; 32], model: &'static str, decision: Decision) {
+        if matches!(
+            decision.outcome,
+            Outcome::InvalidOutput | Outcome::Truncated
+        ) {
+            return;
+        }
         if self.0.len() == MAX_ENTRIES {
             self.0.pop_front();
         }
-        self.0.push_back((key, result));
+        self.0.push_back(CachedSelection {
+            key,
+            model,
+            decision,
+        });
     }
+}
+
+// Both sessions must have opened their files before the parent releases its
+// verified handles at the ready frame. Share one runtime and load each once.
+fn open_models<T: Send>(
+    settings: &Settings,
+    open: impl Fn(&Path) -> Result<T, Error> + Sync,
+) -> Result<(T, Option<T>), Error> {
+    let Some(path) = settings.multilingual.as_deref() else {
+        return Ok((open(&settings.model)?, None));
+    };
+    std::thread::scope(|scope| {
+        let secondary = || open(path);
+        let loader = if settings.threads.get() > 1 {
+            std::thread::Builder::new()
+                .name("Veya multilingual".into())
+                .spawn_scoped(scope, secondary)
+                .ok()
+        } else {
+            None
+        };
+        let english = open(&settings.model);
+        let Some(loader) = loader else {
+            return Ok((english?, Some(secondary()?)));
+        };
+        let multilingual = loader
+            .join()
+            .map_err(|_| Error::Runtime("multilingual loader stopped".into()))?;
+        Ok((english?, Some(multilingual?)))
+    })
 }
 
 struct Session {
@@ -193,13 +241,11 @@ struct Session {
 
 impl Session {
     fn start(s: Settings) -> Result<Self, veya_core::Error> {
+        if !s.model.is_dir() || s.multilingual.as_ref().is_some_and(|path| !path.is_dir()) {
+            return Err(Error::ModelDirectory);
+        }
         let runtime = Runtime::new(&s.runtime, s.threads)?;
-        let english = runtime.open(&s.model)?;
-        let multilingual = s
-            .multilingual
-            .as_ref()
-            .map(|path| runtime.open(path))
-            .transpose()?;
+        let (english, multilingual) = open_models(&s, |path| runtime.open(path))?;
         Ok(Self {
             english,
             multilingual,
@@ -255,25 +301,26 @@ impl Session {
             _ => return Err(INVALID),
         };
         // Include the complete catalog (order, descriptions), language, limits and policy.
-        // Exclude the correlation ID. Only the digest and decision are kept in the cache.
+        // Stream the request into the digest to avoid a second plaintext buffer.
+        // The correlation ID is excluded. Only the digest, route and decision persist.
         let key = if request.cache {
-            Some(<[u8; 32]>::from(Sha256::digest(
-                serde_json::to_vec(&request).map_err(|_| INVALID)?,
-            )))
+            let mut hasher = Sha256::new();
+            serde_json::to_writer(&mut hasher, &request).map_err(|_| INVALID)?;
+            Some(<[u8; 32]>::from(hasher.finalize()))
         } else {
             None
         };
-        let cached = key.and_then(|k| self.cache.get(&k));
-        let (model, engine) = self.model(&request.state, &request.language);
-        let make_reply = |result: &Decision, cached: bool| {
+        let make_reply = |result: &Decision, model: &str, cached: bool| {
             let mut reply = json!(result);
             reply["id"] = json!(request.id);
             reply["model"] = json!(model);
             reply["cached"] = json!(cached);
             reply
         };
-        if let Some(value) = cached {
-            return Ok(make_reply(&value, true));
+        // The full request determines routing. Hits need neither a new
+        // language scan nor a second copy of the selected label.
+        if let Some(hit) = key.and_then(|k| self.cache.get(&k)) {
+            return Ok(make_reply(&hit.decision, hit.model, true));
         }
         let policy = ChoicePolicy {
             min_confidence: request.min_confidence,
@@ -291,14 +338,13 @@ impl Session {
         let prepared = policy
             .prepare(&request.instructions, &options)
             .map_err(|_| INVALID)?;
+        let (model, engine) = self.model(&request.state, &request.language);
         let result = engine
             .select_limited(request.state, &prepared, limit)
             .map_err(|_| "inference_failed")?;
-        let reply = make_reply(&result, false);
-        if let Some(key) = key
-            && !matches!(result.outcome, Outcome::InvalidOutput | Outcome::Truncated)
-        {
-            self.cache.add(key, result);
+        let reply = make_reply(&result, model, false);
+        if let Some(key) = key {
+            self.cache.add(key, model, result);
         }
         Ok(reply)
     }
