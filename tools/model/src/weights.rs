@@ -1,7 +1,7 @@
 //! Read only the SafeTensors index up front. Write ONNX external data a tensor
 //! at a time so large embeddings do not require a second full checkpoint in RAM.
 
-use crate::Result;
+use crate::{Precision, Result};
 use half::{bf16, f16};
 use safetensors::tensor::{Dtype, Metadata};
 use serde_json::{Value, json};
@@ -36,7 +36,7 @@ pub struct External {
     pub filename: &'static str,
     pub offset: u64,
     pub length: u64,
-    pub scale: Option<f32>,
+    pub scale: Option<Vec<f32>>,
 }
 
 impl Sink {
@@ -91,46 +91,58 @@ fn transfer(
     sink: &mut Sink,
     dtype: Dtype,
     size: usize,
-    quantize: bool,
-) -> Result<Option<f32>> {
+    channels: usize,
+) -> Result<Option<Vec<f32>>> {
     let mut raw = vec![0u8; BLOCK];
     let mut values = Vec::with_capacity(BLOCK / 2);
     let mut bytes = Vec::with_capacity(BLOCK * 2);
     let mut scale = None;
-    if quantize {
-        // A single symmetric weight scale per matrix matches DynamicQuantizeLinear.
-        // Scan twice instead of materializing each matrix in memory.
+    // SafeTensors stores linear weights as [out, in]. A single scale
+    // spans the whole tensor, otherwise each output row gets its own.
+    let elements = size / if dtype == Dtype::F32 { 4 } else { 2 };
+    let width = elements / channels.max(1);
+    if channels != 0 {
+        if channels > 65536 || width == 0 || !elements.is_multiple_of(channels) {
+            return Err("invalid quantization axis".into());
+        }
         let start = source.stream_position()?;
-        let mut peak = 0f32;
+        let mut peaks = vec![0f32; channels];
+        let mut cursor = 0;
         let mut remaining = size;
         while remaining > 0 {
             let len = remaining.min(BLOCK);
             source.read_exact(&mut raw[..len])?;
             decode(dtype, &raw[..len], &mut values)?;
             for v in &values {
-                peak = peak.max(v.abs());
+                let peak = &mut peaks[cursor / width];
+                *peak = peak.max(v.abs());
+                cursor += 1;
             }
             remaining -= len;
         }
-        scale = Some(if peak == 0.0 {
-            1.0
-        } else {
-            (peak / 127.0).max(f32::MIN_POSITIVE)
-        });
+        for peak in &mut peaks {
+            *peak = if *peak == 0.0 {
+                1.0
+            } else {
+                (*peak / 127.0).max(f32::MIN_POSITIVE)
+            };
+        }
+        scale = Some(peaks);
         source.seek(SeekFrom::Start(start))?;
     }
+    let mut cursor = 0;
     let mut remaining = size;
     while remaining > 0 {
         let len = remaining.min(BLOCK);
         source.read_exact(&mut raw[..len])?;
         decode(dtype, &raw[..len], &mut values)?;
         bytes.clear();
-        if let Some(scale) = scale {
-            bytes.extend(
-                values
-                    .iter()
-                    .map(|v| (v / scale).round_ties_even().clamp(-127.0, 127.0) as i8 as u8),
-            );
+        if let Some(scales) = &scale {
+            for value in &values {
+                let scale = scales[cursor / width];
+                bytes.push((value / scale).round_ties_even().clamp(-127.0, 127.0) as i8 as u8);
+                cursor += 1;
+            }
         } else {
             bytes.extend(values.iter().flat_map(|v| v.to_le_bytes()));
         }
@@ -181,7 +193,7 @@ impl Weights {
             .ok_or_else(|| format!("missing tensor {name}"))?
             .shape)
     }
-    pub fn emit(&mut self, name: &str, quantize: bool) -> Result<External> {
+    pub fn emit(&mut self, name: &str, precision: Precision) -> Result<External> {
         let info = self
             .index
             .info(name)
@@ -207,7 +219,12 @@ impl Weights {
             sink,
             info.dtype,
             to - from,
-            quantize && !trainable,
+            match precision {
+                _ if trainable => 0,
+                Precision::Float => 0,
+                Precision::Tensor => 1,
+                Precision::Channel => *info.shape.first().ok_or("expected matrix")?,
+            },
         )?;
         let length = sink.position - offset;
         if trainable {
@@ -248,6 +265,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn channel_scales_follow_output_rows_across_read_boundaries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let width = BLOCK / 4 + 3;
+        let mut input = tempfile::tempfile()?;
+        for value in [127.0_f32, -0.125, 0.0] {
+            input.write_all(&value.to_le_bytes().repeat(width))?;
+        }
+        input.rewind()?;
+        let mut sink = Sink::open(dir.path(), DATA)?;
+        let scales = transfer(&mut input, &mut sink, Dtype::F32, 3 * width * 4, 3)?;
+        assert_eq!(scales.unwrap(), [1.0, 0.125 / 127., 1.0]);
+        sink.finish()?;
+        let payload = std::fs::read(dir.path().join(DATA))?;
+        assert_eq!(payload.len(), 3 * width);
+        for (row, expected) in payload.chunks_exact(width).zip([127, -127, 0]) {
+            assert!(row.iter().all(|&byte| byte as i8 == expected));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn reject_bad_payload_and_nonfinite_weights() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("checkpoint");
@@ -259,7 +297,7 @@ mod tests {
         data.extend([0, 0, 0, 124]);
         std::fs::write(&p, &data).unwrap();
         let mut w = Weights::open(&p, d.path(), false).unwrap();
-        assert!(w.emit("x", false).is_err());
-        assert!(w.emit("missing", false).is_err());
+        assert!(w.emit("x", Precision::Float).is_err());
+        assert!(w.emit("missing", Precision::Float).is_err());
     }
 }

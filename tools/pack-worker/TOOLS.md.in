@@ -23,6 +23,11 @@ standard I/O server using the same absolute paths for `--worker`,
 
 ### Export and fine-tune
 
+For the pinned Glide English checkpoint, use `--int8 --per-channel` to export
+an inference model with the same channel scales. Use `--int8` alone to set a
+single scale per matrix. Check decisions on your own inputs before replacing a
+working model. The training example below starts with full precision.
+
 Start with a Veya sequential ModernBERT checkpoint containing
 `model.safetensors`, its encoder configuration, tokenizer and agent
 configuration. Choose fresh output directories with enough space for

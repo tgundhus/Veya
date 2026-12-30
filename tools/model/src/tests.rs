@@ -30,6 +30,7 @@ fn fixture(root: &Path) -> Result<Options> {
             let value: f32 = match name {
                 "type_emb.weight" if i % 4 == 0 => 1.,
                 "type_emb.weight" if i % 4 == 1 => -1.,
+                "head.layers.0.self_attn.in_proj_weight" => i as f32 / 64.,
                 "scorer.1.weight" if i % 5 == 0 => 1.,
                 "scorer.3.weight" if i == 0 => 1.,
                 "scorer.3.bias" => 0.25,
@@ -83,7 +84,7 @@ fn fixture(root: &Path) -> Result<Options> {
         checkpoint,
         output: root.join("export"),
         training: true,
-        int8: false,
+        precision: Precision::Float,
     })
 }
 
@@ -98,7 +99,11 @@ fn produces_shared_trainable_graph_and_quantized_copy() -> Result<()> {
     let marker = b"scorer_features";
     assert!(!normal.windows(marker.len()).any(|window| window == marker));
     assert!(train.windows(marker.len()).any(|window| window == marker));
-    let meta = config(&opts.output.join("training.json"))?;
+    assert_eq!(
+        fs::read(opts.output.join("rl_agent_config.json"))?,
+        fs::read(opts.checkpoint.join("rl_agent_config.json"))?
+    );
+    let (meta, _) = config(&opts.output.join("training.json"))?;
     let scorer = fs::read(opts.output.join("scorer.bin"))?;
     assert_eq!(meta["hidden_size"], 4);
     assert_eq!(meta["weights"]["scorer.3.bias"]["offset"], 16);
@@ -106,10 +111,15 @@ fn produces_shared_trainable_graph_and_quantized_copy() -> Result<()> {
     assert_eq!(&scorer[16..], &0.25_f32.to_le_bytes());
     let size = fs::metadata(opts.output.join("model.onnx.data"))?.len();
     opts.output = tmp.path().join("int8");
-    opts.int8 = true;
+    opts.precision = Precision::Tensor;
     opts.training = false;
     export(&opts)?;
-    assert!(fs::metadata(opts.output.join("model.onnx.data"))?.len() < size);
+    let data = fs::read(opts.output.join("model.onnx.data"))?;
+    assert!((data.len() as u64) < size);
+    let projection: Vec<_> = (0..48)
+        .flat_map(|i| (i as f32 / 64.).to_le_bytes())
+        .collect();
+    assert!(data.windows(projection.len()).any(|w| w == projection));
     assert!(!opts.output.join("scorer.bin").exists());
     Ok(())
 }
@@ -134,10 +144,10 @@ fn executes_dynamic_graphs_with_single_and_padded_markers() -> Result<()> {
     let env = ort::init_from(env::var_os("ORT_DYLIB_PATH").ok_or("missing ONNX runtime path")?)?
         .with_telemetry(false)
         .build()?;
-    for int8 in [false, true] {
+    for precision in [Precision::Float, Precision::Tensor, Precision::Channel] {
         let tmp = tempfile::tempdir()?;
         let mut options = fixture(tmp.path())?;
-        options.int8 = int8;
+        options.precision = precision;
         export(&options)?;
         for graph in ["model.onnx", "model.train.onnx"] {
             let mut session = Session::builder(&env)?
@@ -167,7 +177,12 @@ fn executes_dynamic_graphs_with_single_and_padded_markers() -> Result<()> {
                     // GELU(1 / sqrt(0.5 + eps)) + 0.25
                     let expected = if *active { 1.553 } else { -1e4 };
                     assert!(
-                        (logit - expected).abs() < if int8 { 0.03 } else { 0.001 },
+                        (logit - expected).abs()
+                            < if precision != Precision::Float {
+                                0.03
+                            } else {
+                                0.001
+                            },
                         "{logit}"
                     );
                 }

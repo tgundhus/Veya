@@ -18,12 +18,15 @@ outputs. Batch size, sequence length and number of markers remain dynamic.
 | Flag | Effect |
 |---|---|
 | Default | Expand F16, BF16 or F32 checkpoint weights to FP32. Allow roughly 1.7 GB of free disk space for ModernBERT-large. |
-| `--int8` | Apply one symmetric INT8 weight scale per linear matrix and dynamically quantize its input. Embeddings and normalization remain FP32. Check decision agreement on representative data before deployment. |
+| `--int8` | Apply one symmetric INT8 weight scale per eligible linear matrix and dynamically quantize its input. Embeddings and normalization remain FP32. Check decision agreement on representative data before deployment. |
+| `--int8 --per-channel` | Scale each output channel separately. Use this for the pinned English Glide model's weight layout. Recheck accuracy for other checkpoints and runtime versions. |
 | `--training` | Export `model.train.onnx` with a third output, `scorer_features`. Both graphs share `model.onnx.data` and a separate FP32 `scorer.bin`. The latter must accompany both graphs. `training.json` records the byte ranges of the final scorer tensors. |
 
-The flags can be combined. With `--training` and `--int8`, the final linear
-scorer remains FP32. The training graph emits one hidden vector per marker,
-including any masked markers. Exclude masked markers from the loss.
+The decision head's packed query, key and value projections stay in FP32 to
+match the deployed INT8 models. The flags can be combined. With `--training`
+and `--int8`, the final linear scorer remains FP32. The training graph emits
+one hidden vector per marker, including masked markers. Exclude masked
+markers from the loss.
 
 The exporter rejects other encoder families, parallel option layouts, unexpected
 weights and unsupported data types. It never downloads models or runs code from

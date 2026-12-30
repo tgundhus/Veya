@@ -1,8 +1,8 @@
 //! ONNX IR 9, default opset 20. Only writes the protobuf messages used by
 //! this exporter. External data locations are fixed relative file names.
 
-use crate::Result;
 use crate::weights::{External, Weights};
+use crate::{Precision, Result};
 use std::path::Path;
 
 const FLOAT: i64 = 1;
@@ -143,12 +143,12 @@ pub struct Graph {
     graph: Proto,
     sequence: usize,
     weights: Weights,
-    int8: bool,
+    precision: Precision,
     features: Option<String>,
 }
 
 impl Graph {
-    pub fn new(weights: Weights, int8: bool) -> Self {
+    pub fn new(weights: Weights, precision: Precision) -> Self {
         let mut graph = Proto::default();
         graph.text(2, "veya");
         for (name, kind, shape) in [
@@ -164,7 +164,7 @@ impl Graph {
             graph,
             sequence: 0,
             weights,
-            int8,
+            precision,
             features: None,
         }
     }
@@ -214,7 +214,7 @@ impl Graph {
     }
 
     pub fn weight(&mut self, name: &str) -> Result<String> {
-        let w = self.weights.emit(name, false)?;
+        let w = self.weights.emit(name, Precision::Float)?;
         self.graph.message(5, external(name, &w));
         Ok(name.to_owned())
     }
@@ -236,7 +236,13 @@ impl Graph {
     }
 
     pub fn linear_io(&mut self, x: &str, weight: &str, bias: Option<&str>) -> Result<String> {
-        let w = self.weights.emit(weight, self.int8)?;
+        // Match the deployed precision for packed Q/K/V in the decision head.
+        let precision = if weight.ends_with(".self_attn.in_proj_weight") {
+            Precision::Float
+        } else {
+            self.precision
+        };
+        let w = self.weights.emit(weight, precision)?;
         if w.dims.len() != 2 {
             return Err(format!("expected matrix {weight}").into());
         }
@@ -251,7 +257,11 @@ impl Graph {
                 &[],
             );
             let mm = self.op("Cast", &[&mm], &[Attr::Int("to", FLOAT)]);
-            let weight_scale = self.scalar_f32(scale);
+            let weight_scale = if scale.len() == 1 {
+                self.scalar_f32(scale[0])
+            } else {
+                self.f32(&[scale.len() as i64], &scale)
+            };
             let scales = self.op("Mul", &[&input[1], &weight_scale], &[]);
             self.op("Mul", &[&mm, &scales], &[])
         } else {

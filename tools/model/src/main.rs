@@ -18,17 +18,25 @@ use weights::Weights;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str =
-    "veya-model export --checkpoint DIRECTORY --output NEW_DIRECTORY [--training] [--int8]
+    "veya-model export --checkpoint DIRECTORY --output NEW_DIRECTORY [--training] [--int8 [--per-channel]]
 
 The input must be a local sequential ModernBERT checkpoint. Default weights
 are FP32. Use --training to keep a separate trainable scorer and emit a
-feature graph. Use --int8 for per-tensor dynamic CPU quantization.";
+feature graph. Use --int8 for dynamic CPU quantization.
+Add --per-channel for an independent weight scale per output channel.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Precision {
+    Float,
+    Tensor,
+    Channel,
+}
 
 struct Options {
     checkpoint: PathBuf,
     output: PathBuf,
     training: bool,
-    int8: bool,
+    precision: Precision,
 }
 
 impl Options {
@@ -40,7 +48,7 @@ impl Options {
             _ => return Err(USAGE.into()),
         }
         let (mut checkpoint, mut output) = (None, None);
-        let (mut training, mut int8) = (false, false);
+        let (mut training, mut int8, mut per_channel) = (false, false, false);
         while let Some(arg) = args.next() {
             let mut path = || -> Result<PathBuf> {
                 let p = args.next().ok_or(USAGE)?;
@@ -54,6 +62,7 @@ impl Options {
                 Some("--output") if output.is_none() => output = Some(path()?),
                 Some("--training") if !training => training = true,
                 Some("--int8") if !int8 => int8 = true,
+                Some("--per-channel") if !per_channel => per_channel = true,
                 _ => return Err(USAGE.into()),
             }
         }
@@ -61,12 +70,17 @@ impl Options {
             checkpoint: checkpoint.ok_or(USAGE)?,
             output: output.ok_or(USAGE)?,
             training,
-            int8,
+            precision: match (int8, per_channel) {
+                (false, false) => Precision::Float,
+                (true, false) => Precision::Tensor,
+                (true, true) => Precision::Channel,
+                (false, true) => return Err("--per-channel requires --int8".into()),
+            },
         }))
     }
 }
 
-fn config(path: &Path) -> Result<Value> {
+fn config(path: &Path) -> Result<(Value, Vec<u8>)> {
     let mut data = Vec::new();
     const LIMIT: u64 = 1024 * 1024;
     fs::File::open(path)?
@@ -79,7 +93,7 @@ fn config(path: &Path) -> Result<Value> {
     if !cfg.is_object() {
         return Err("expected checkpoint configuration object".into());
     }
-    Ok(cfg)
+    Ok((cfg, data))
 }
 
 fn validate(model: &Weights, encoder: &Value, cfg: &Value) -> Result<u64> {
@@ -149,8 +163,8 @@ fn export(options: &Options) -> Result<()> {
     if dest.try_exists()? {
         return Err("choose an unused output directory".into());
     }
-    let encoder = config(&root.join("encoder/config.json"))?;
-    let cfg = config(&root.join("rl_agent_config.json"))?;
+    let (encoder, _) = config(&root.join("encoder/config.json"))?;
+    let (cfg, config_bytes) = config(&root.join("rl_agent_config.json"))?;
     let parent = dest.parent().ok_or("invalid output directory")?;
     fs::create_dir_all(parent)?;
     let stage = tempfile::Builder::new()
@@ -174,11 +188,10 @@ fn export(options: &Options) -> Result<()> {
         .filter(|m| m.is_object())
         .ok_or("tokenizer is missing the model")?;
     fs::write(out.join(tokenizer), raw)?;
-    serde_json::to_writer_pretty(
-        fs::File::create_new(out.join("rl_agent_config.json"))?,
-        &cfg,
-    )?;
-    let mut graph = onnx::Graph::new(model, options.int8);
+    // Preserve the validated calibration values exactly. Re-serialization can
+    // round temperatures or reorder keys depending on workspace features.
+    fs::write(out.join("rl_agent_config.json"), config_bytes)?;
+    let mut graph = onnx::Graph::new(model, options.precision);
     let h = encoder::build(&mut graph, &encoder)?;
     let (logits, actions) = head::build(&mut graph, &encoder, &cfg, &h)?;
     graph.save(out, hidden, options.training, &logits, &actions)?;
