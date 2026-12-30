@@ -94,6 +94,24 @@ fn real_english_export() -> Result<(), Error> {
     }
     let scalar = engine.predict(states[0].clone(), &questions)?;
     assert_eq!(scalar.ids(), ["team", "priority", "urgent"]);
+    // A single-question decision should keep its confidence when other
+    // states are queued with batch size one.
+    let isolated = QuestionSet::new().with(
+        "team",
+        Question::choice_labels("Which team?", ["payment", "delivery", "access"])?,
+    )?;
+    let queued = engine.predict_batch(&states, &isolated, &BatchOptions::new().batch_size(1))?;
+    for (state, row) in states.iter().zip(queued) {
+        let alone = engine.predict(state.clone(), &isolated)?;
+        assert_eq!(
+            row["team"].answer_confidence(),
+            alone["team"].answer_confidence()
+        );
+        assert_eq!(
+            row["team"].as_choice().unwrap().choice,
+            alone["team"].as_choice().unwrap().choice
+        );
+    }
     let options = PredictOptions::new().min_confidence(MinConfidence::scalar(1.0)?);
     let gated = engine.predict_with_options(states[0].clone(), &questions, &options)?;
     assert!(gated["priority"].low_confidence());

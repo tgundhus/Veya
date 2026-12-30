@@ -116,7 +116,11 @@ Each row has `model`, `input_tokens` and `answers` as above, in the original
 state order. One invalid or truncated result fails the entire call.
 
 Both batch and long prediction support `batch_size` from 1 to 16. The default
-of 1 keeps independent INT8 activation ranges. Larger batches can change scores.
+of 1 separates states or windows. With dynamic INT8, questions for the same
+state or window still share activation ranges. Changing the question set or
+increasing the batch size can change scores and confidence gates. For an
+independent decision, submit one question or schema field per request and
+keep the default batch size.
 
 ### Predict long
 

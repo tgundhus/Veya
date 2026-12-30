@@ -84,9 +84,12 @@ fn triage(engine: &Engine) -> Result<(), Error> {
 }
 ```
 
-Batch size one preserves independent INT8 activation ranges. Larger batches
-can change borderline answers. For longer documents, use `LongOptions`
-with `predict_long` and inspect each answer's `window()` for token offsets.
+With dynamic INT8, `batch_size(1)` separates states. Questions for one
+state still share activation ranges. Adding a question can change another
+answer's score and whether it passes a confidence gate. For an independent
+decision, use one question per call and a batch size of one. For longer
+documents, use `LongOptions` with `predict_long` and inspect each answer's
+`window()` for token offsets.
 
 ## Gate individual fields
 
