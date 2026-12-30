@@ -7,6 +7,18 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 fn check_predictions(exchange: &mut impl FnMut(&Value) -> Value) {
+    let case: Value = serde_json::from_str(include_str!("fixtures/noul.json")).unwrap();
+    let mut request =
+        json!({"id":61,"op":"predict","state":case["named"]["state"],"questions":case["wire"]});
+    let response = exchange(&request);
+    assert!(
+        response["answers"]["urgent"]["probability"].is_number(),
+        "{response}"
+    );
+    request["id"] = 62.into();
+    request["questions"][0]["labels"] = json!({"true":"Ja"});
+    assert_eq!(exchange(&request)["error"], "invalid_request");
+
     let state = "I forgot my password and need urgent help.";
     let questions = json!([
         {"type":"choice","id":"team","instructions":"Which team should help?",
@@ -196,6 +208,7 @@ fn typed_requests_share_a_session_with_selection() {
                 json!({"properties":{"team":{"enum":["same","same"]}}}),
             ),
             ("cache", json!(true)),
+            ("min_confidence", Value::Null),
             ("min_confidence", json!(1.1)),
             ("language", json!("!")),
         ] {
@@ -237,6 +250,16 @@ fn typed_requests_share_a_session_with_selection() {
         other["cache"] = json!(false);
         other["id"] = json!(16);
         assert_eq!(exchange(&other)["cached"], false);
+        if multilingual.is_some() {
+            let routed = exchange(&json!({
+                "id":17, "op":"predict_batch",
+                "states":["Les siste e-post", "Set a 10 min timer", "Send til Johan"],
+                "questions":[{"id":"urgent","type":"noul","instructions":"Is it urgent?"}]
+            }));
+            assert_eq!(routed["rows"][0]["model"], "multilingual");
+            assert_eq!(routed["rows"][1]["model"], "english");
+            assert_eq!(routed["rows"][2]["model"], "multilingual");
+        }
         assert_eq!(
             exchange(&json!({"id":7,"op":"clear"})),
             json!({"id":7,"cleared":true})

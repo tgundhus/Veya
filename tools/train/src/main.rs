@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-mod dataset;
+use veya_train as dataset;
 mod fit;
 mod model;
 mod resume;

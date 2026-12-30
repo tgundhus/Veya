@@ -19,6 +19,10 @@ Any local process can use the default service. For a shared machine, set a priva
 
 ## Make a request
 
+For a named `noul` question, `labels` supplies the two outcome names and
+`criteria` describes them. Both use the keys `false` and `true`.
+See the [shared question format](../worker-io/README.md).
+
 In a second shell, send one JSON object per POST using HTTP/1.1, Content-Length and application/json.
 
 ```powershell

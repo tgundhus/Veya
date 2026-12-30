@@ -45,6 +45,36 @@ fn preserves_declaration_order_and_descriptions() {
 }
 
 #[test]
+fn named_outcomes_do_not_replace_their_descriptions() {
+    let case: Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/noul.json")).unwrap();
+    let mut request =
+        json!({"id":1,"op":"predict","state":case["named"]["state"],"questions":case["wire"]});
+    let plan = parse(&request).unwrap();
+    assert_eq!(
+        json!(laya::SequenceBuilder::render_options(
+            &plan.questions["urgent"]
+        )),
+        case["rendered"]
+    );
+    for labels in [
+        Value::Null,
+        json!(["Nei", "Ja"]),
+        json!({"true":"Ja"}),
+        json!({"true":"Ja","false":false}),
+        json!({"true":" Ja ","false":"Ja"}),
+        json!({"true":"Ja","false":"Nei","other":"Vet ikke"}),
+        json!({"true":"\nJa","false":"Nei"}),
+        json!({"true":"Ja","false":" "}),
+        json!({"true":"ø".repeat(257),"false":"Nei"}),
+    ] {
+        request["questions"][0]["labels"] = labels;
+        assert!(matches!(parse(&request), Err(INVALID)), "{request}");
+    }
+    assert!(prepare(br#"{"id":1,"op":"predict","state":"x","questions":[{"id":"q","type":"noul","instructions":"yes?","labels":{"true":"yes","true":"no","false":"maybe"}}]}"#).is_err());
+}
+
+#[test]
 fn rejects_ambiguous_requests_and_unsupported_options() {
     let request = json!({"id":1,"op":"predict","state":"x","questions":[field("q")]});
     assert!(parse(&request).is_ok());

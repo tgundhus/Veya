@@ -152,4 +152,20 @@ fn local_worker_mcp_call() {
     assert_eq!(data["model"], "english", "{reply}");
     assert!(data["answers"]["team"]["choice"].is_string());
     assert_eq!(reply["id"], 12);
+
+    let case: Value =
+        serde_json::from_str(include_str!("../../../veya-rust/tests/fixtures/noul.json")).unwrap();
+    let mut predict = |questions: &Value| {
+        let call = json!({"jsonrpc":"2.0","method":"tools/call","id":13,"params":{
+            "name":"veya_predict","arguments":{"state":case["named"]["state"],"questions":questions}
+        }});
+        let reply = respond(&mut phase, call, &mut local).unwrap();
+        let data = &reply["result"]["structuredContent"];
+        assert!(
+            data["answers"]["urgent"]["probability"].is_number(),
+            "{reply}"
+        );
+        data.clone()
+    };
+    assert_eq!(predict(&case["named"]["questions"]), predict(&case["wire"]));
 }

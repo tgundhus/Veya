@@ -63,9 +63,12 @@ fn descriptor(name: &str, description: &str) -> Value {
             "id":{"type":"string"},"type":{"enum":["choice","score","noul"]},"instructions":{"type":"string"},
             "options":{"type":"array","description":"Pairs of label and description for choice."},
             "levels":{"type":"array","items":{"type":"string"},"description":"Score levels from low to high."},
-            "if_true":{"type":"string"},"if_false":{"type":"string"}
+            "if_true":{"type":"string"},"if_false":{"type":"string"},
+            "labels":{"type":"object","required":["false","true"],"additionalProperties":false,
+                "description":"Boolean outcome names, distinct from if_false and if_true descriptions.",
+                "properties":{"false":{"type":"string","minLength":1},"true":{"type":"string","minLength":1}}}
         }}},
-        {"type":"object","minProperties":1,"maxProperties":32,"description":"Named questions. Use criteria as a label map for choice or ordered array for score."}
+        {"type":"object","minProperties":1,"maxProperties":32,"description":"Named questions. Use criteria as a label map for choice or ordered array for score. For noul, use labels for outcome names and criteria for descriptions, each keyed by false and true."}
     ]});
     let mut props = json!({});
     let mut required = Vec::new();

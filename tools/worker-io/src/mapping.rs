@@ -24,8 +24,7 @@ fn question(id: String, spec: Value) -> Result<Value> {
     }
     spec.insert("id".into(), Value::String(id));
     let criteria = spec.remove("criteria").unwrap_or(Value::Null);
-    let labels = spec.remove("labels").unwrap_or(Value::Null);
-    if !labels.is_null() && spec.get("type").and_then(Value::as_str) != Some("noul") {
+    if spec.contains_key("labels") && spec.get("type").and_then(Value::as_str) != Some("noul") {
         return Err("invalid_labels");
     }
     match spec.get("type").and_then(Value::as_str) {
@@ -52,22 +51,33 @@ fn question(id: String, spec: Value) -> Result<Value> {
             }
         }
         Some("noul") => {
-            if !criteria.is_null() && !labels.is_null() {
-                return Err("conflicting_noul_labels");
-            }
-            let names = if labels.is_null() { criteria } else { labels };
-            if !names.is_null() {
-                let Value::Object(values) = names else {
+            // Labels name outcomes. Only criteria supply their descriptions.
+            if let Some(labels) = spec.get("labels") {
+                let pair = labels.as_object().ok_or("invalid_labels")?;
+                let name = |key: &str| {
+                    pair.get(key)
+                        .and_then(Value::as_str)
+                        .filter(|s| s.len() <= 512 && !s.chars().any(char::is_control))
+                        .map(str::trim)
+                        .unwrap_or("")
+                };
+                let (no, yes) = (name("false"), name("true"));
+                if pair.len() != 2 || no.is_empty() || yes.is_empty() || no == yes {
                     return Err("invalid_labels");
+                }
+            }
+            if !criteria.is_null() {
+                let Value::Object(values) = criteria else {
+                    return Err("invalid_criteria");
                 };
                 for (key, text) in values {
-                    let key = match key.as_str() {
+                    let key = match key.to_ascii_lowercase().as_str() {
                         "false" => "if_false",
                         "true" => "if_true",
-                        _ => return Err("invalid_labels"),
+                        _ => return Err("invalid_criteria"),
                     };
                     if !text.is_string() || spec.insert(key.into(), text).is_some() {
-                        return Err("invalid_labels");
+                        return Err("invalid_criteria");
                     }
                 }
             }
@@ -168,9 +178,34 @@ mod tests {
             body["questions"][0]["options"],
             json!([["z", "last"], ["a", ""]])
         );
-        assert_eq!(body["questions"][1]["if_false"], "no");
+        assert_eq!(body["questions"][1]["labels"]["false"], "no");
+        assert!(body["questions"][1].get("if_false").is_none());
         assert_eq!(body["questions"][2]["levels"], json!(["low", "high"]));
         assert_eq!(body["language"], "nb-no");
+    }
+
+    #[test]
+    fn criteria_and_labels_remain_distinct() {
+        let case: Value =
+            serde_json::from_str(include_str!("../../../veya-rust/tests/fixtures/noul.json"))
+                .unwrap();
+        let mut body = case["named"].clone();
+        normalize(&mut body, true).unwrap();
+        assert_eq!(body["questions"], case["wire"]);
+        let mut duplicate = case["named"].clone();
+        duplicate["questions"]["urgent"]["if_true"] = json!("Haster");
+        assert!(normalize(&mut duplicate, true).is_err());
+        for labels in [
+            Value::Null,
+            json!({"true":"Ja"}),
+            json!({"false":"Nei","true":"Nei "}),
+            json!({"false":"Nei","true":42}),
+            json!({"false":"Nei","true":"\nJa"}),
+        ] {
+            let mut bad = case["named"].clone();
+            bad["questions"]["urgent"]["labels"] = labels;
+            assert!(normalize(&mut bad, true).is_err());
+        }
     }
 
     #[test]

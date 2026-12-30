@@ -277,6 +277,44 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local tokenizer under VEYA_TEST_MODEL"]
+    fn sparse_named_and_dense_wire_labels_train_identically() -> Result<()> {
+        use serde_json::{Value, json};
+        use std::io::Write;
+
+        let case: Value =
+            serde_json::from_str(include_str!("../../../veya-rust/tests/fixtures/noul.json"))?;
+        let mut sparse = case["named"].clone();
+        sparse["gold"] = json!({"urgent":{"probabilities":{"true":1}}});
+        let mut dense = sparse.clone();
+        dense["gold"]["urgent"]["probabilities"]["false"] = json!(0);
+        dense["questions"]["urgent"] = case["wire"][0].clone();
+        let mut rows = tempfile::NamedTempFile::new()?;
+        writeln!(rows, "{sparse}")?;
+        writeln!(rows, "{dense}")?;
+
+        let path = std::env::var_os("VEYA_TEST_MODEL").expect("set VEYA_TEST_MODEL");
+        let examples = veya_train::load(std::path::Path::new(&path), rows.path(), 0.1)?;
+        let [a, b] = examples.as_slice() else {
+            panic!("expected two supervised questions")
+        };
+        assert_eq!(a.ids, b.ids);
+        assert_eq!(a.positions, b.positions);
+        assert_eq!(a.target, [0., 1.]);
+        assert_eq!(b.target, a.target);
+        let grad = |item: &veya_train::Item| {
+            let sample = Sample {
+                features: vec![1., 2., -1., 0.5],
+                target: item.target.clone(),
+                qtype: item.qtype,
+            };
+            gradient(&[sample], &[0.25, -0.125], None)
+        };
+        assert_eq!(grad(a), grad(b));
+        Ok(())
+    }
+
+    #[test]
     fn matches_finite_differences_for_a_soft_target() {
         let rows = [fixture()];
         let w = [0.25, -0.125];

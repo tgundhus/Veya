@@ -13,7 +13,7 @@ use std::path::Path;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Debug)]
-pub(crate) struct Item {
+pub struct Item {
     pub ids: Vec<i64>,
     pub positions: Vec<i64>,
     pub qtype: i64,
@@ -143,10 +143,19 @@ impl Definition {
                     for (key, value) in map {
                         let key = key.to_ascii_lowercase();
                         if !matches!(key.as_str(), "false" | "true")
+                            || !value.is_string()
                             || descriptions.insert(key, value.clone()).is_some()
                         {
-                            return Err("noul criteria only accept true and false".into());
+                            return Err("noul criteria require text keyed by true or false".into());
                         }
+                    }
+                }
+                for (name, key) in [("if_false", "false"), ("if_true", "true")] {
+                    if let Some(value) = raw.get(name)
+                        && (!value.is_string()
+                            || descriptions.insert(key.into(), value.clone()).is_some())
+                    {
+                        return Err("invalid or duplicate noul description".into());
                     }
                 }
                 let mut q = Question::noul(
@@ -154,10 +163,17 @@ impl Definition {
                     descriptions.remove("false").unwrap_or_default(),
                     descriptions.remove("true").unwrap_or_default(),
                 );
-                if let Some(labels) = raw.get("labels").filter(|v| !v.is_null()) {
+                if let Some(labels) = raw.get("labels") {
                     let pair = labels.as_object().ok_or("invalid noul labels")?;
-                    let f = labels["false"].as_str().unwrap_or("").trim();
-                    let t = labels["true"].as_str().unwrap_or("").trim();
+                    let name = |key: &str| {
+                        pair.get(key)
+                            .and_then(Value::as_str)
+                            .filter(|s| s.len() <= 512 && !s.chars().any(char::is_control))
+                            .map(str::trim)
+                            .unwrap_or("")
+                    };
+                    let f = name("false");
+                    let t = name("true");
                     if pair.len() != 2 || f.is_empty() || t.is_empty() || t == f {
                         return Err("noul needs two distinct nonblank labels".into());
                     }
@@ -227,14 +243,10 @@ impl Definition {
         let map = entry["probabilities"]
             .as_object()
             .ok_or("gold needs probabilities")?;
-        let mut weights = vec![
-            if self.question.as_noul().is_some() {
-                0.5
-            } else {
-                0.0
-            };
-            self.labels.len()
-        ];
+        // A sparse target assigns no mass to omitted outcomes, including
+        // false and true. Only the explicitly supplied weights are normalized.
+        let mut weights = vec![0.0; self.labels.len()];
+        let mut assigned = HashSet::new();
         for (key, value) in map {
             let typed_key = serde_json::from_str::<Value>(key).ok();
             let i = self
@@ -245,6 +257,9 @@ impl Definition {
                     None => typed_key.as_ref() == Some(v),
                 })
                 .ok_or("gold contains an unknown label")?;
+            if !assigned.insert(i) {
+                return Err("gold assigns the same outcome twice".into());
+            }
             weights[i] = value
                 .as_f64()
                 .filter(|x| x.is_finite() && *x >= 0.0)
@@ -255,7 +270,7 @@ impl Definition {
             return Err("probability sum overflow".into());
         }
         if sum == 0.0 {
-            return Ok(vec![1.0 / weights.len() as f32; weights.len()]);
+            return Err("gold needs at least one positive probability".into());
         }
         Ok(weights.into_iter().map(|v| (v / sum) as f32).collect())
     }
@@ -512,7 +527,7 @@ fn csv_labels(text: &str) -> Result<Vec<String>> {
     Ok(labels)
 }
 
-pub(crate) fn compatible_csv(train: &Path, validation: &Path) -> Result<()> {
+pub fn compatible_csv(train: &Path, validation: &Path) -> Result<()> {
     if is_csv(train)
         && is_csv(validation)
         && csv_labels(&fs::read_to_string(train)?)? != csv_labels(&fs::read_to_string(validation)?)?
@@ -522,9 +537,9 @@ pub(crate) fn compatible_csv(train: &Path, validation: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn load(model_dir: &Path, data: &Path, smoothing: f64) -> Result<Vec<Item>> {
+pub fn load(model_dir: &Path, data: &Path, smoothing: f64) -> Result<Vec<Item>> {
     let tokenizer = model_dir.join("tokenizer");
-    let special = crate::model::tokenizer_config(model_dir)?;
+    let special = crate::tokenizer_config(model_dir)?;
     let enc = Encoder {
         smoothing,
         config: LayaConfig::load(model_dir.join("rl_agent_config.json"))?,
@@ -604,6 +619,54 @@ mod tests {
     }
 
     #[test]
+    fn sparse_and_dense_probabilities_have_identical_supervision() {
+        let def = Definition::parse(&json!({"type":"noul","instructions":"Haster det?"})).unwrap();
+        let target = |p: Value| def.gold(&json!({"probabilities":p}));
+        assert_eq!(target(json!({"true":1})).unwrap(), [0., 1.]);
+        assert_eq!(target(json!({"false":0.2})).unwrap(), [1., 0.]);
+        assert_eq!(target(json!({"false":0,"true":1})).unwrap(), [0., 1.]);
+        assert_eq!(target(json!({"true":3,"false":1})).unwrap(), [0.25, 0.75]);
+        for invalid in [
+            json!({}),
+            json!({"true":0}),
+            json!({"false":0,"true":0}),
+            json!({"true":1," true":2}),
+            json!({"true":-1}),
+            json!({"yes":1}),
+        ] {
+            assert!(target(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn norwegian_labels_and_descriptions_match_worker_rendering() {
+        let case: Value =
+            serde_json::from_str(include_str!("../../../veya-rust/tests/fixtures/noul.json"))
+                .unwrap();
+        for question in [&case["named"]["questions"]["urgent"], &case["wire"][0]] {
+            let def = Definition::parse(question).unwrap();
+            assert_eq!(
+                json!(SequenceBuilder::render_options(&def.question)),
+                case["rendered"]
+            );
+        }
+        let mut invalid = case["named"]["questions"]["urgent"].clone();
+        invalid["if_true"] = json!("duplicate");
+        assert!(Definition::parse(&invalid).is_err());
+        for labels in [
+            Value::Null,
+            json!({"true":"Ja"}),
+            json!({"true":"Ja","false":" Ja "}),
+            json!({"true":"\tJa","false":"Nei"}),
+            json!({"true":"Ja","false":"ø".repeat(257)}),
+        ] {
+            let mut bad = case["named"]["questions"]["urgent"].clone();
+            bad["labels"] = labels;
+            assert!(Definition::parse(&bad).is_err());
+        }
+    }
+
+    #[test]
     fn teacher_observations_preserve_types_and_reject_duplicates() {
         let def = Definition::parse(
             &json!({"type":"choice","instructions":"Team?","criteria":[1,"two"]}),
@@ -652,7 +715,7 @@ mod tests {
         );
         let tokenizer = HfTokenizer::from_file_with_config(
             Path::new(&model).join("tokenizer/tokenizer.json"),
-            crate::model::tokenizer_config(Path::new(&model))
+            crate::tokenizer_config(Path::new(&model))
                 .unwrap()
                 .as_deref(),
         )

@@ -22,10 +22,37 @@ const MAX_SCAN_ANSWERS: usize = 128;
 
 // Omission uses the default. Reject explicit null instead of silently
 // disabling a gate or a caller-supplied scan limit.
-fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+pub(super) fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     input: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(input).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoulLabels {
+    #[serde(rename = "false")]
+    negative: String,
+    #[serde(rename = "true")]
+    positive: String,
+}
+
+// A derived struct also accepts a positional JSON array. Require explicit
+// outcome names so swapping the order cannot invert a Boolean decision.
+fn named_labels<'de, D: Deserializer<'de>>(input: D) -> Result<Option<NoulLabels>, D::Error> {
+    struct Named;
+    impl<'de> serde::de::Visitor<'de> for Named {
+        type Value = NoulLabels;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object with false and true labels")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<NoulLabels, A::Error> {
+            NoulLabels::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    input.deserialize_map(Named).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -48,6 +75,8 @@ enum Field {
         if_false: Option<String>,
         #[serde(default, deserialize_with = "present")]
         if_true: Option<String>,
+        #[serde(default, deserialize_with = "named_labels")]
+        labels: Option<NoulLabels>,
     },
 }
 
@@ -94,7 +123,18 @@ fn questions(fields: Vec<Field>) -> Result<QuestionSet, &'static str> {
                 instructions,
                 if_false,
                 if_true,
-            } => (id, Question::noul(instructions, if_false, if_true)),
+                labels,
+            } => {
+                let mut question = Question::noul(instructions, if_false, if_true);
+                if let Some(NoulLabels { negative, positive }) = labels {
+                    if !label(&negative) || !label(&positive) || negative.trim() == positive.trim()
+                    {
+                        return Err(INVALID);
+                    }
+                    question = question.with_noul_labels(negative.trim(), positive.trim());
+                }
+                (id, question)
+            }
         };
         if !label(&id) {
             return Err(INVALID);

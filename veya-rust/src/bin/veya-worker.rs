@@ -150,7 +150,7 @@ struct TypedRequest {
     schema: Value,
     #[serde(default = "automatic")]
     language: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "predict::present")]
     min_confidence: Option<f64>,
 }
 

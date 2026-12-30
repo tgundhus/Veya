@@ -86,6 +86,19 @@ a catalog of questions and the expected answer for each supervised question.
 | `score` | Ordered levels | Zero-based index, optionally between levels |
 
 A distribution in `gold.<id>.probabilities` can provide soft labels.
+Omitted outcomes get zero weight. Weights must be finite and nonnegative
+with a positive sum. They are normalized before training. For a Boolean
+question, `{"true":1}` and `{"false":0,"true":1}` give the same target.
+
+For a Boolean question, use `labels` for the two names shown to the model
+and `criteria` for descriptions. You can send the same named question to
+the HTTP and MCP adapters. Both render the false outcome first. Training
+targets still use `false` and `true`, regardless of the display language.
+
+```json
+{"state":"Vi må svare før klokken tre.","questions":{"urgent":{"type":"noul","instructions":"Haster det?","labels":{"false":"Nei","true":"Ja"},"criteria":{"false":"Kan vente","true":"Svar nå"}}},"gold":{"urgent":{"probabilities":{"true":1}}}}
+```
+
 For a single classification task, a UTF-8 CSV with `text,label` columns
 also works. CSV training and validation files must introduce the same
 labels in the same order. Use JSONL to supply explicit criteria.

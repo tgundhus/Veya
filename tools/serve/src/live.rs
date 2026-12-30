@@ -39,6 +39,13 @@ fn loopback_routes_share_one_local_worker() {
     server.strict = false;
     let post = |path: &str, body| request(&server, &listener, path, body);
     assert_eq!(post("/predict", json!({"state":"bad"})).0, 422);
+    let case: Value =
+        serde_json::from_str(include_str!("../../../veya-rust/tests/fixtures/noul.json")).unwrap();
+    let (code, norwegian) = post("/predict", case["named"].clone());
+    assert_eq!(code, 200);
+    assert!(norwegian["answers"]["urgent"]["probability"].is_number());
+    let wire = json!({"state":case["named"]["state"],"questions":case["wire"]});
+    assert_eq!(post("/predict", wire), (200, norwegian));
     let state = "I forgot my password.";
     let questions = json!({"urgent":{"type":"noul","instructions":"Is this urgent?"}});
     let payload = json!({"state":state,"questions":questions});

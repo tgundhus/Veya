@@ -1,0 +1,22 @@
+{
+  "named": {
+    "state": "Vi må svare før klokken tre.",
+    "questions": {
+      "urgent": {
+        "type": "noul",
+        "instructions": "Haster det?",
+        "labels": {"true": "Ja", "false": "Nei"},
+        "criteria": {"true": "Svar nå", "false": "Kan vente"}
+      }
+    }
+  },
+  "wire": [{
+    "type": "noul",
+    "id": "urgent",
+    "instructions": "Haster det?",
+    "labels": {"false": "Nei", "true": "Ja"},
+    "if_false": "Kan vente",
+    "if_true": "Svar nå"
+  }],
+  "rendered": ["Nei: Kan vente", "Ja: Svar nå"]
+}

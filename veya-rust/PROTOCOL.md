@@ -16,8 +16,10 @@ an `op`. Send one operation per frame. Inference accepts a string `state`
 or, for `predict_batch`, an array of `states`. The optional `language` hint
 defaults to `auto`.
 Use `en`, `nb`, `no`, `nn` or another language code. Tags must contain 2–35
-ASCII letters, digits, hyphens or underscores. Without a second model all
-requests use the English checkpoint.
+ASCII letters, digits, hyphens or underscores. An explicit language tag
+takes precedence over text detection. Auto detection uses up to 4,000
+characters and considers Norwegian command phrases alongside the language
+detector. Without a second model all requests use the English checkpoint.
 
 ## Select
 
@@ -57,7 +59,8 @@ for that field. Unconstrained strings and nested objects are unsupported.
 
 The reply contains a value for each field. An optional `min_confidence` in
 [0, 1] gates each field independently. Below-threshold fields become JSON
-null. Omitting the threshold leaves the gate off. For example, the English
+null. Omitting the threshold leaves the gate off. An explicit
+`"min_confidence": null` returns `invalid_request`. For example, the English
 INT8 model returned the following partial decision.
 
 ```json
@@ -84,7 +87,14 @@ reject unknown fields and never read or write cached selections.
 |---|---|---|
 | `choice` | `options` holds 1–32 pairs of unique string label and string description | `choice` is a highest-probability label. `probabilities` maps each label to its probability. |
 | `score` | `levels` holds 1–10 strings in ascending order | `score` is the expected zero-based level. `probabilities` is an array in level order. |
-| `noul` | Optional `if_false` and `if_true` strings describe each outcome | `probability` estimates the chance that the statement holds. |
+| `noul` | Optional `if_false` and `if_true` strings describe each outcome. Optional `labels` names both outcomes. | `probability` estimates the chance that the statement holds. |
+
+For example, `"labels":{"false":"Nei","true":"Ja"}` changes the two outcome
+names while retaining the descriptions. Set `"if_false":"Kan vente"` and
+`"if_true":"Svar nå"` to supply Norwegian descriptions too. Both names must
+be distinct after trimming, nonblank, control-free and at most 512 UTF-8
+bytes each. Omit `labels` to keep the defaults. Boolean options always
+appear in false, true order.
 
 The English INT8 checkpoint returned this example. Match answers by ID and
 probabilities by label, regardless of JSON object key order.

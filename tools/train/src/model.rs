@@ -3,11 +3,8 @@
 use crate::{Result, dataset::Item, fit::Sample};
 use ort::{environment::Environment, session::Session, value::TensorRef};
 use serde::Deserialize;
-use std::{
-    fs,
-    ops::Range,
-    path::{Path, PathBuf},
-};
+use std::{fs, ops::Range, path::Path};
+use veya_train::{TOKENIZER_CONFIG, regular, tokenizer_config};
 
 #[derive(Deserialize)]
 struct Slice {
@@ -53,37 +50,12 @@ pub(crate) struct Head {
     range: Range<usize>,
 }
 
-fn regular(dir: &Path, name: &str) -> Result<PathBuf> {
-    let path = dir.join(name);
-    let metadata = path.symlink_metadata()?;
-    if !metadata.is_file() || metadata.len() == 0 {
-        return Err(format!("expected regular file {name}").into());
-    }
-    Ok(path)
-}
-
 fn bounded(dir: &Path, name: &str) -> Result<Vec<u8>> {
     let path = regular(dir, name)?;
     if path.metadata()?.len() > 1024 * 1024 {
         return Err("unexpectedly large training metadata or projection".into());
     }
     Ok(fs::read(path)?)
-}
-
-const TOKENIZER_CONFIG: &str = "tokenizer/tokenizer_config.json";
-
-// Use the same special-token definitions during encoding and after publication.
-pub(crate) fn tokenizer_config(dir: &Path) -> Result<Option<PathBuf>> {
-    for name in [TOKENIZER_CONFIG, "tokenizer_config.json"] {
-        if dir.join(name).try_exists()? {
-            let path = regular(dir, name)?;
-            if path.metadata()?.len() > 1 << 20 {
-                return Err("tokenizer configuration exceeds 1 MiB".into());
-            }
-            return Ok(Some(path));
-        }
-    }
-    Ok(None)
 }
 
 impl Head {

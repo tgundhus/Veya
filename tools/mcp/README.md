@@ -38,6 +38,10 @@ Initialization, status and routing can run before loading weights.
 
 ## Make a request
 
+For named Boolean questions, use `labels` for the two outcome names and
+`criteria` for their descriptions. Both use the keys `false` and `true`.
+See the [shared question format](../worker-io/README.md).
+
 After MCP initialization, use `tools/list` for input schemas. This `tools/call` request scores a synthetic support message.
 
 ```json

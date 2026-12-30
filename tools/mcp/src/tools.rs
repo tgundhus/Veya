@@ -62,6 +62,9 @@ fn preset(name: &str, state: &mut Value) -> Result<Value> {
                 }
                 Question::Noul(noul) => {
                     field["type"] = json!("noul");
+                    if let Some(labels) = q.labels() {
+                        field["labels"] = labels.clone();
+                    }
                     if !noul.if_false().is_null() {
                         field["if_false"] = noul.if_false().clone()
                     }

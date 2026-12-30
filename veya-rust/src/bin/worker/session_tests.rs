@@ -2,6 +2,22 @@ use super::*;
 use std::sync::Mutex;
 use std::thread;
 
+#[test]
+fn decide_accepts_an_omitted_threshold_but_rejects_null() {
+    let mut frame = json!({
+        "id": 1, "op": "decide", "state": "I need help",
+        "schema": {"properties": {"urgent": {"type": "boolean"}}}
+    });
+    let parse = |value: &Value| serde_json::from_value::<TypedRequest>(value.clone());
+    assert_eq!(parse(&frame).unwrap().min_confidence, None);
+    for threshold in [0.0, 1.0] {
+        frame["min_confidence"] = json!(threshold);
+        assert_eq!(parse(&frame).unwrap().min_confidence, Some(threshold));
+    }
+    frame["min_confidence"] = Value::Null;
+    assert!(parse(&frame).is_err());
+}
+
 fn settings(threads: u32, both: bool) -> Settings {
     Settings {
         model: "english".into(),
