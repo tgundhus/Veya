@@ -18,7 +18,7 @@ use zip::{CompressionMethod, DateTime, ZipWriter, write::SimpleFileOptions};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Files = BTreeMap<String, Vec<u8>>;
-const STEM: &str = "veya-rust-windows-x64-rc2";
+const STEM: &str = "veya-rust-windows-x64-rc3";
 const USAGE: &str = "pack-veya-worker --output DIR [--tools DIR]
   (--runtime DIR | --worker EXE --onnx NUGET_DIR --vc-runtime DIR)
   [--model DIR --model-notice FILE [--multilingual DIR --multilingual-notice FILE]]";

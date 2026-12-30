@@ -3,7 +3,7 @@
 The worker kit builds independently from the Veya checkout, a local ONNX
 Runtime package, the Visual C++ runtime DLLs and a populated Cargo cache.
 Choose a fresh output folder. Each variant writes
-`veya-rust-windows-x64-rc2.zip` and its `.sha256` sidecar.
+`veya-rust-windows-x64-rc3.zip` and its `.sha256` sidecar.
 
 ## Build from local inputs
 
@@ -64,6 +64,8 @@ raw checkpoints, logs and unrelated files stay out of the kit.
 For model export, scorer fine-tuning, calibration, loopback HTTP and MCP,
 build all five tools and add `--tools` to either command. The kit also includes
 their notices, synthetic examples and usage instructions.
+The [full-encoder trainer](../finetune/README.md) is a separate source build.
+Its CPU and CUDA dependencies are outside this inference kit.
 
 ```powershell
 cargo build --manifest-path tools/Cargo.toml --workspace --bins --release --locked --offline --target-dir $target
