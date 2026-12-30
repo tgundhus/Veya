@@ -147,6 +147,42 @@ fn validate(result: &Prediction, questions: &QuestionSet) -> Result<(), Error> {
     Ok(())
 }
 
+fn threshold(answer: &Answer, gate: &MinConfidence) -> f64 {
+    match gate {
+        MinConfidence::Scalar(minimum) => *minimum,
+        MinConfidence::Map(map) => answer
+            .option_bucket()
+            .and_then(|key| map.get(&key))
+            .or_else(|| map.get(laya::confidence::DEFAULT_BUCKET_KEY))
+            .copied()
+            .unwrap_or(0.0),
+    }
+}
+
+// End hooks can replace a gated result with one from another call. Typed
+// answers carry the verdict themselves. Reject stale flags rather than
+// rebuilding the immutable row and losing its usage and scan diagnostics.
+fn validate_gates(result: &Prediction, gate: Option<&MinConfidence>) -> Result<(), Error> {
+    for (_, answer) in result.iter() {
+        let minimum = gate.map(|gate| threshold(answer, gate));
+        let low = minimum.is_some_and(|min| answer.answer_confidence() < min);
+        let verdict = minimum.map(|_| {
+            if low {
+                laya::confidence::GATE_ABSTAINED
+            } else {
+                laya::confidence::GATE_PASSED
+            }
+        });
+        if answer.abstention_threshold() != minimum
+            || answer.low_confidence() != low
+            || answer.abstention() != verdict
+        {
+            return Err(Error::InvalidOutput);
+        }
+    }
+    Ok(())
+}
+
 fn project(
     result: &Prediction,
     schema: &Value,
@@ -160,15 +196,9 @@ fn project(
     // answer. Apply the caller's threshold to the actual value being projected.
     for (id, value) in &mut values {
         let answer = result.get(id).ok_or(Error::InvalidOutput)?;
-        let minimum = match gate {
-            Some(MinConfidence::Scalar(minimum)) => Some(minimum),
-            Some(MinConfidence::Map(map)) => answer
-                .option_bucket()
-                .and_then(|key| map.get(&key))
-                .or_else(|| map.get(laya::confidence::DEFAULT_BUCKET_KEY)),
-            None => None,
-        };
-        if abstains(answer) || minimum.is_some_and(|&min| answer.answer_confidence() < min) {
+        if abstains(answer)
+            || gate.is_some_and(|g| answer.answer_confidence() < threshold(answer, g))
+        {
             *value = Value::Null;
         }
     }
@@ -176,21 +206,11 @@ fn project(
 }
 
 impl Engine {
-    /// Return one typed answer per question in declaration order.
-    /// Rejects truncated state or collapsed options instead of scoring a partial request.
-    pub fn predict(
+    // Schema calls project their own final verdict. Both paths must enforce
+    // the same shape, order and truncation checks before handling gates.
+    fn validated_row(
         &self,
-        state: impl Into<Value>,
-        questions: &QuestionSet,
-    ) -> Result<Prediction, Error> {
-        self.predict_with_options(state, questions, &PredictOptions::default())
-    }
-
-    /// Like [`Self::predict`] with optional language calibration, confidence gates and hooks.
-    /// A gated answer retains its scores. Check [`Answer::low_confidence`] before using it.
-    pub fn predict_with_options(
-        &self,
-        state: impl Into<Value>,
+        state: Value,
         questions: &QuestionSet,
         options: &PredictOptions,
     ) -> Result<Prediction, Error> {
@@ -199,9 +219,7 @@ impl Engine {
         Ok(result)
     }
 
-    /// Score states in input order, even when grouped by length for efficiency.
-    /// Set `BatchOptions::batch_size(1)` for single-state INT8 quantization ranges.
-    pub fn predict_batch(
+    fn validated_batch(
         &self,
         states: &[Value],
         questions: &QuestionSet,
@@ -217,6 +235,86 @@ impl Engine {
         Ok(results)
     }
 
+    fn independent_rows(
+        &self,
+        state: Value,
+        questions: &QuestionSet,
+        options: &PredictOptions,
+    ) -> impl Iterator<Item = Result<Prediction, Error>> {
+        let states = std::iter::repeat_n(state, questions.len());
+        questions
+            .iter()
+            .zip(states)
+            .map(move |((id, question), state)| {
+                let single = QuestionSet::new().with(id, question.clone())?;
+                self.validated_row(state, &single, options)
+            })
+    }
+
+    /// Return one typed answer per question in declaration order.
+    /// Rejects truncated state or collapsed options instead of scoring a partial request.
+    pub fn predict(
+        &self,
+        state: impl Into<Value>,
+        questions: &QuestionSet,
+    ) -> Result<Prediction, Error> {
+        self.predict_with_options(state, questions, &PredictOptions::default())
+    }
+
+    /// Like [`Self::predict`] with optional language calibration, confidence gates and hooks.
+    /// A gated answer retains its scores. Check [`Answer::low_confidence`] before using it.
+    /// A hook returning gate metadata inconsistent with this call produces [`Error::InvalidOutput`].
+    pub fn predict_with_options(
+        &self,
+        state: impl Into<Value>,
+        questions: &QuestionSet,
+        options: &PredictOptions,
+    ) -> Result<Prediction, Error> {
+        let result = self.validated_row(state.into(), questions, options)?;
+        validate_gates(&result, options.min_confidence.as_ref())?;
+        Ok(result)
+    }
+
+    /// Score each question alone against the same state, in declaration order.
+    ///
+    /// Dynamic INT8 graphs share an activation range across rows in a forward pass.
+    /// This method uses a separate pass for each question, so unrelated questions
+    /// and their padding cannot change that range. Each returned prediction has
+    /// one answer and its own usage diagnostics.
+    ///
+    /// Each question gets the same hooks and confidence gates as a separate
+    /// [`Self::predict_with_options`] call. A failure stops the sequence and returns no
+    /// partial predictions. An empty set makes no calls.
+    pub fn predict_independent(
+        &self,
+        state: impl Into<Value>,
+        questions: &QuestionSet,
+        options: &PredictOptions,
+    ) -> Result<Vec<Prediction>, Error> {
+        self.independent_rows(state.into(), questions, options)
+            .map(|row| {
+                let row = row?;
+                validate_gates(&row, options.min_confidence.as_ref())?;
+                Ok(row)
+            })
+            .collect()
+    }
+
+    /// Score states in input order, even when grouped by length for efficiency.
+    /// Set `BatchOptions::batch_size(1)` for single-state INT8 quantization ranges.
+    pub fn predict_batch(
+        &self,
+        states: &[Value],
+        questions: &QuestionSet,
+        options: &BatchOptions,
+    ) -> Result<Vec<Prediction>, Error> {
+        let results = self.validated_batch(states, questions, options)?;
+        for result in &results {
+            validate_gates(result, options.min_confidence.as_ref())?;
+        }
+        Ok(results)
+    }
+
     /// Scan a long state with overlapping windows. Each answer's confidence applies to
     /// its own winning window, whose token offsets are available via [`Answer::window`].
     pub fn predict_long(
@@ -227,6 +325,7 @@ impl Engine {
     ) -> Result<Prediction, Error> {
         let result = self.0.predict_long(state, questions, options)?;
         validate(&result, questions)?;
+        validate_gates(&result, None)?;
         Ok(result)
     }
 
@@ -248,10 +347,27 @@ impl Engine {
     ) -> Result<Map<String, Value>, Error> {
         let questions = questions_from_json_schema(schema)?;
         project(
-            &self.predict_with_options(state, &questions, options)?,
+            &self.validated_row(state.into(), &questions, options)?,
             schema,
             options.min_confidence.as_ref(),
         )
+    }
+
+    /// Project a schema with one independent model pass per field.
+    /// Uses the same isolation as [`Self::predict_independent`] and the same
+    /// null-on-abstention policy as [`Self::decide_with_options`].
+    pub fn decide_independent(
+        &self,
+        state: impl Into<Value>,
+        schema: &Value,
+        options: &PredictOptions,
+    ) -> Result<Map<String, Value>, Error> {
+        let questions = questions_from_json_schema(schema)?;
+        let mut fields = Map::new();
+        for row in self.independent_rows(state.into(), &questions, options) {
+            fields.extend(project(&row?, schema, options.min_confidence.as_ref())?);
+        }
+        Ok(fields)
     }
 
     /// Apply the same schema and confidence gate to a batch, preserving state order.
@@ -262,7 +378,7 @@ impl Engine {
         options: &BatchOptions,
     ) -> Result<Vec<Map<String, Value>>, Error> {
         let questions = questions_from_json_schema(schema)?;
-        self.predict_batch(states, &questions, options)?
+        self.validated_batch(states, &questions, options)?
             .iter()
             .map(|result| project(result, schema, options.min_confidence.as_ref()))
             .collect()

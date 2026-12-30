@@ -54,9 +54,11 @@ one JSON request per line and prints each serialized decision.
 | Method | Result |
 |---|---|
 | `predict` | Typed answers to one or more questions about a state |
+| `predict_independent` | One typed prediction per question, each scored in isolation |
 | `predict_batch` | One prediction per state, preserving input order |
 | `predict_long` | An answer per question with its strongest scan window when multiple windows are scored |
 | `decide` and `decide_batch` | Flat objects containing enum labels, booleans or bounded integers |
+| `decide_independent` | One flat object with each field scored in isolation |
 
 A `choice` answer contains a label and its distribution. A `score` answer
 reports an expected zero-based level. A `noul` answer estimates the probability
@@ -84,12 +86,38 @@ fn triage(engine: &Engine) -> Result<(), Error> {
 }
 ```
 
-With dynamic INT8, `batch_size(1)` separates states. Questions for one
-state still share activation ranges. Adding a question can change another
-answer's score and whether it passes a confidence gate. For an independent
-decision, use one question per call and a batch size of one. For longer
-documents, use `LongOptions` with `predict_long` and inspect each answer's
-`window()` for token offsets.
+For longer documents, use `LongOptions` with `predict_long` and inspect each
+answer's `window()` for token offsets.
+
+## Isolate questions on dynamic INT8 models
+
+`batch_size(1)` separates states. Questions for one state still share
+activation ranges. Adding a question can change another answer's score and
+whether it passes a confidence gate. When that matters, use
+`predict_independent` for typed answers or `decide_independent` for a schema.
+Both take `PredictOptions` and run one forward pass per question. Expect
+higher latency for larger sets. Evaluate thresholds using the same method
+you will use in production.
+
+```rust
+use veya_core::{Engine, Error, PredictOptions, QuestionSet};
+
+fn score(engine: &Engine, questions: &QuestionSet) -> Result<(), Error> {
+    let options = PredictOptions::new();
+    for row in engine.predict_independent("I paid twice.", questions, &options)? {
+        for (id, answer) in row.iter() {
+            println!("{id} {}", answer.answer_confidence());
+        }
+    }
+    Ok(())
+}
+```
+
+Each question starts with a fresh copy of the same state. Per-call hooks
+run once per question, in declaration order. A hook that substitutes a cached
+answer must return a matching single-question prediction. Each row retains
+its own token accounting. A failed question stops the call and discards prior
+rows. An empty question set returns an empty vector without invoking hooks.
 
 ## Gate individual fields
 
@@ -97,6 +125,12 @@ documents, use `LongOptions` with `predict_long` and inspect each answer's
 below its confidence threshold becomes JSON null. Omit the gate by calling
 `decide`. For typed scores, `predict_with_options` retains each answer and
 sets its `low_confidence()` flag when it falls below the gate.
+
+For cached results, use `ctx.skip(...)` in a start hook so the engine can
+apply the current confidence gate. End hooks run after gating. If an end
+hook replaces a typed answer with a stale threshold, verdict or flag, the
+whole call returns `Error::InvalidOutput`. Schema methods check the final
+score against the requested threshold and return null for rejected fields.
 
 ```rust
 use serde_json::json;

@@ -1,8 +1,10 @@
 //! Set VEYA_TEST_MODEL and ORT_DYLIB_PATH to test an English export entirely offline.
 
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
 use veya_core::{
-    BatchOptions, Engine, Error, LongOptions, MinConfidence, PredictOptions, Question, QuestionSet,
+    Answer, BatchOptions, Engine, Error, LongOptions, MinConfidence, PredictOptions, Question,
+    QuestionSet, hooks::CallHooks,
 };
 
 #[test]
@@ -31,6 +33,77 @@ fn typed_prediction_contract() -> Result<(), Error> {
     assert!(matches!(
         Question::choice_labels("Which?", ["same", "same"]).map_err(Error::from),
         Err(Error::InvalidInput)
+    ));
+    Ok(())
+}
+
+fn independent_questions(
+    engine: &Engine,
+    state: &Value,
+    questions: &QuestionSet,
+    schema: &Value,
+) -> Result<(), Error> {
+    let options = PredictOptions::new().min_confidence(MinConfidence::map([
+        ("noul:2", 0.0),
+        ("score:3-5", 1.0),
+        ("default", 0.75),
+    ])?);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let replacement = state.clone();
+    let hooks = CallHooks::new().on_predict_start(move |ctx| {
+        seen.lock().unwrap().push(ctx.questions.len());
+        ctx.states[0] = replacement.clone();
+        Ok(())
+    });
+    let rows =
+        engine.predict_independent("placeholder", questions, &options.clone().hooks(hooks))?;
+    assert_eq!(rows.len(), questions.len());
+    assert_eq!(*calls.lock().unwrap(), vec![1; questions.len()]);
+    for ((id, question), row) in questions.iter().zip(rows) {
+        let single = QuestionSet::new().with(id, question.clone())?;
+        let alone = engine.predict_with_options(state.clone(), &single, &options)?;
+        assert_eq!(row.ids(), [id]);
+        assert_eq!(row.usage(), alone.usage());
+        assert_eq!(row.state_usage(), alone.state_usage());
+        let (actual, expected) = (&row[id], &alone[id]);
+        assert_eq!(actual.action(), expected.action());
+        assert_eq!(actual.confidence(), expected.confidence());
+        assert_eq!(actual.answer_confidence(), expected.answer_confidence());
+        assert_eq!(actual.low_confidence(), expected.low_confidence());
+        assert_eq!(
+            actual.abstention_threshold(),
+            expected.abstention_threshold()
+        );
+        match (actual, expected) {
+            (Answer::Choice(a), Answer::Choice(b)) => {
+                assert_eq!(a.choice, b.choice);
+                assert_eq!(a.probabilities, b.probabilities);
+            }
+            (Answer::Score(a), Answer::Score(b)) => {
+                assert_eq!(a.score, b.score);
+                assert_eq!(a.probabilities, b.probabilities);
+            }
+            (Answer::Noul(a), Answer::Noul(b)) => assert_eq!(a.probability, b.probability),
+            _ => panic!("answer type changed for {id}"),
+        }
+    }
+    let fields = engine.decide_independent(state.clone(), schema, &options)?;
+    let properties = schema["properties"].as_object().unwrap();
+    assert!(fields.keys().eq(properties.keys()));
+    for (id, property) in properties {
+        let one = json!({"properties":{(id): property}});
+        let alone = engine.decide_with_options(state.clone(), &one, &options)?;
+        assert_eq!(fields[id], alone[id]);
+    }
+    assert!(
+        engine
+            .predict_independent(state.clone(), &QuestionSet::new(), &options)?
+            .is_empty()
+    );
+    assert!(matches!(
+        engine.predict_independent("billing ".repeat(550), questions, &options),
+        Err(Error::Truncated)
     ));
     Ok(())
 }
@@ -94,6 +167,7 @@ fn real_english_export() -> Result<(), Error> {
     }
     let scalar = engine.predict(states[0].clone(), &questions)?;
     assert_eq!(scalar.ids(), ["team", "priority", "urgent"]);
+    independent_questions(&engine, &states[0], &questions, &schema)?;
     // A single-question decision should keep its confidence when other
     // states are queued with batch size one.
     let isolated = QuestionSet::new().with(
@@ -125,15 +199,27 @@ fn real_english_export() -> Result<(), Error> {
         engine.decide_with_options(states[0].clone(), &schema, &options)?["priority"].is_null()
     );
 
-    // A hook replaying a prior ungated response must not re-enable a field
-    // rejected by this call's threshold.
-    let replay = engine.predict(
-        states[0].clone(),
-        &laya::questions_from_json_schema(&schema)?,
-    )?;
+    // Start-hook cache hits must receive this call's gate without losing
+    // the original prediction's usage diagnostics.
+    let schema_questions = laya::questions_from_json_schema(&schema)?;
+    let replay = engine.predict(states[0].clone(), &schema_questions)?;
     assert!(!replay["priority"].low_confidence());
     assert!(replay["priority"].answer_confidence() < 1.0);
-    let hooks = veya_core::hooks::CallHooks::new().on_predict_end(move |ctx| {
+    let cached = replay.clone();
+    let start = CallHooks::new().on_predict_start(move |ctx| ctx.skip(vec![cached.clone()]));
+    let regated = engine.predict_with_options(
+        states[0].clone(),
+        &schema_questions,
+        &options.clone().hooks(start),
+    )?;
+    assert!(regated["priority"].low_confidence());
+    assert_eq!(regated["priority"].abstention_threshold(), Some(1.0));
+    assert_eq!(regated.usage(), replay.usage());
+    assert_eq!(regated.state_usage(), replay.state_usage());
+
+    // An end-hook replacement happens after the gate. Typed APIs must reject
+    // stale metadata, while schema APIs still return null for rejected fields.
+    let hooks = CallHooks::new().on_predict_end(move |ctx| {
         ctx.results = Some(vec![replay.clone()]);
         Ok(())
     });
@@ -141,11 +227,20 @@ fn real_english_export() -> Result<(), Error> {
     let batch_options = BatchOptions::new()
         .min_confidence(MinConfidence::scalar(1.0)?)
         .hooks(hooks);
+    assert!(matches!(
+        engine.predict_with_options(states[0].clone(), &schema_questions, &gated_options),
+        Err(Error::InvalidOutput)
+    ));
+    assert!(matches!(
+        engine.predict_batch(&states[..1], &schema_questions, &batch_options),
+        Err(Error::InvalidOutput)
+    ));
     assert!(
         engine.decide_with_options(states[0].clone(), &schema, &gated_options)?["priority"]
             .is_null()
     );
     assert!(engine.decide_batch(&states[..1], &schema, &batch_options)?[0]["priority"].is_null());
+    check_replayed_threshold(&engine, &states[0])?;
 
     assert!(
         engine
@@ -180,5 +275,31 @@ fn real_english_export() -> Result<(), Error> {
     let scan = engine.predict_long(long, &single, &LongOptions::new().batch_size(1))?;
     assert!(scan.scan_usage().unwrap().windows > 1);
     assert!(scan["topic"].window().is_some());
+    Ok(())
+}
+
+fn check_replayed_threshold(engine: &Engine, state: &Value) -> Result<(), Error> {
+    let schema = json!({"properties":{"urgent":{"type":"boolean"}}});
+    let questions = laya::questions_from_json_schema(&schema)?;
+    let previous = PredictOptions::new().min_confidence(MinConfidence::scalar(0.0)?);
+    let replay = engine.predict_with_options(state.clone(), &questions, &previous)?;
+    assert!(!replay["urgent"].low_confidence());
+    let hooks = CallHooks::new().on_predict_end(move |ctx| {
+        ctx.results = Some(vec![replay.clone()]);
+        Ok(())
+    });
+    // The threshold changed even though the binary answer passes both gates.
+    let options = PredictOptions::new()
+        .min_confidence(MinConfidence::map([("noul:2", 0.25)])?)
+        .hooks(hooks.clone());
+    assert!(matches!(
+        engine.predict_independent(state.clone(), &questions, &options),
+        Err(Error::InvalidOutput)
+    ));
+    assert!(engine.decide_independent(state.clone(), &schema, &options)?["urgent"].is_boolean());
+    assert!(matches!(
+        engine.predict_long(state.clone(), &questions, &LongOptions::new().hooks(hooks)),
+        Err(Error::InvalidOutput)
+    ));
     Ok(())
 }
