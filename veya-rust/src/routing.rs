@@ -103,6 +103,7 @@ struct Evidence {
     distinctive: bool,
     shared_noun: bool,
     previous_i: bool,
+    contextual_i: bool,
     today: bool,
     overlap: bool,
     strong_nordic: bool,
@@ -117,6 +118,9 @@ impl Evidence {
         // In “i dag” the first word is a preposition, not an English pronoun.
         // Only use this phrase to support an independent Nordic cue.
         self.today |= self.previous_i && word == "dag";
+        // A location such as “i Outlook” follows an existing phrase. Require
+        // earlier Nordic evidence and a word after “i” before discounting it.
+        self.contextual_i |= self.previous_i && self.words >= 4 && self.hits > 0;
         self.previous_i = word == "i";
         // In Scandinavian sentences "to" means two, and "for" and "i" are common prepositions.
         self.strong_nordic |= matches!(
@@ -164,6 +168,11 @@ impl Evidence {
         let distinctive = self.distinctive || (self.shared_noun && self.hits >= 2);
         if !distinctive || self.words < 2 {
             return false;
+        }
+        // The preposition must be the only English signal. Do not suppress
+        // independent English words in requests discussing Norwegian text.
+        if self.contextual_i && self.english == 1 {
+            return true;
         }
         if self.words < 4 || (self.distinctive && self.today) {
             return !self.english_except_i_for;
@@ -293,6 +302,33 @@ mod tests {
         for language in ["nb", "nb-NO", "de", "fr", "zh-Hant"] {
             assert!(use_multilingual("Please help me", language));
             assert!(use_multilingual("Send a note to Bjørn", language));
+        }
+    }
+
+    #[test]
+    fn norwegian_locations_keep_the_command_language() {
+        for state in [
+            "Send en melding til Johan",
+            "Send en melding til Johan i Teams",
+            "Send melding til Johan i Slack",
+            "Sjekk kalenderen",
+            "Sjekk kalenderen i Outlook",
+            "Vis innboksen i nettleseren",
+            "Sjekk e-posten i Outlook",
+        ] {
+            assert!(use_multilingual(state, "auto"), "{state}");
+            assert!(!use_multilingual(state, "en-US"), "{state}");
+        }
+        for state in [
+            "I need to check my calendar in Outlook",
+            "Can I send a message to Johan in Teams?",
+            "Johan and I use Teams",
+            "What does kalenderen i Outlook mean?",
+            "I saw kalenderen in Outlook",
+            "Send a note to Johan in Teams",
+        ] {
+            assert!(!use_multilingual(state, "auto"), "{state}");
+            assert!(use_multilingual(state, "nb-NO"), "{state}");
         }
     }
 
