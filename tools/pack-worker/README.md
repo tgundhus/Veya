@@ -34,7 +34,7 @@ license texts to `Notices/Tools.txt`. The ZIP includes synthetic data
 and commands to exercise the tools.
 
 Choose the worker-only or the tools build before publishing. Both use
-`veya-rust-windows-x64-beta45.zip`.
+`veya-rust-windows-x64-rc1.zip`.
 
 For an offline build with a populated Cargo cache, add `--offline` before
 `--release`. Run the local checks with

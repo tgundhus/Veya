@@ -14,7 +14,7 @@ use zip::{CompressionMethod, DateTime, ZipWriter, write::SimpleFileOptions};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Files = BTreeMap<String, Vec<u8>>;
-const STEM: &str = "veya-rust-windows-x64-beta45";
+const STEM: &str = "veya-rust-windows-x64-rc1";
 const LIMIT: u64 = 32 * 1024 * 1024;
 const LIBS: &[(&str, &str)] = &[
     (
