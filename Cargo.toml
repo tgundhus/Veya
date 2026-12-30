@@ -1,0 +1,5 @@
+[workspace]
+members = ["veya-rust"]
+# The release utility has a separate dependency graph and never ships with the engine.
+exclude = ["tools/pack-worker"]
+resolver = "3"

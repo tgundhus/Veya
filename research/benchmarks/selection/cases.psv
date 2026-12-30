@@ -1,0 +1,36 @@
+support|payment|I paid twice for the same order.|Jeg betalte to ganger for den samme bestillingen.
+support|delivery|The courier left my parcel at the wrong building.|Budet leverte pakken min til feil bygning.
+support|access|I forgot my account password.|Jeg har glemt passordet til kontoen min.
+support|payment|My card was charged after I cancelled.|Kortet mitt ble belastet etter at jeg avbestilte.
+support|delivery|Where is the package I ordered on Friday?|Hvor er pakken jeg bestilte på fredag?
+support|access|Please help me log in after changing my phone.|Jeg trenger hjelp til å logge inn etter at jeg byttet telefon.
+support|payment|Why am I still being billed every month?|Hvorfor blir jeg fremdeles fakturert hver måned?
+support|delivery|The tracking page says the shipment is delayed.|Sporingssiden sier at forsendelsen er forsinket.
+support|access|I am locked out and the reset link has expired.|Jeg er utestengt, og lenken til å tilbakestille passordet har utløpt.
+support|-|Do you have this jacket in blue?|Har dere denne jakken i blått?
+support|-|How late are you open on Sundays?|Hvor lenge har dere åpent på søndager?
+support|-|Can I bring my dog into the shop?|Kan jeg ta med hunden min inn i butikken?
+document|invoice|Invoice 123. Total due 500 NOK. Pay within 14 days.|Faktura 123. Beløp 500 kr. Betal innen 14 dager.
+document|invitation|You are invited to attend the annual dinner on Saturday. RSVP by Friday.|Du er invitert til årsmiddagen på lørdag. Gi beskjed innen fredag.
+document|receipt|Payment received. Thank you for your purchase. Balance zero.|Betaling mottatt. Takk for kjøpet. Gjenstående beløp null.
+document|invoice|Services rendered last month. Please transfer the outstanding amount to our account.|Tjenester levert forrige måned. Vennligst overfør utestående beløp til kontoen vår.
+document|invitation|Join us for a workshop at noon tomorrow. Please confirm attendance.|Bli med på kurs klokken tolv i morgen. Bekreft at du kommer.
+document|receipt|Your card payment was approved. Transaction reference 772.|Kortbetalingen din er godkjent. Transaksjonsnummer 772.
+document|invoice|Amount payable by 1 July. Late fees apply after the due date.|Beløpet må betales innen 1. juli. Etter forfall tilkommer gebyr.
+document|invitation|We would love to see you at our wedding in June.|Vi vil gjerne se deg i bryllupet vårt i juni.
+document|receipt|Receipt for order 12. Paid in cash. Change 20 NOK.|Kvittering for bestilling 12. Betalt kontant. Vekslepenger 20 kr.
+document|-|Weekly weather forecast. Rain on Monday and Tuesday.|Værmelding for uken. Regn mandag og tirsdag.
+document|-|Mix flour and eggs and bake for twenty minutes.|Bland mel og egg og stek i tjue minutter.
+document|-|Chapter four. The captain returned to the ship at dawn.|Kapittel fire. Kapteinen vendte tilbake til skipet ved daggry.
+feedback|praise|Your support team did an excellent job today.|Kundestøtten deres gjorde en utmerket jobb i dag.
+feedback|complaint|The new interface is awful and I am disappointed.|Det nye brukergrensesnittet er forferdelig, og jeg er skuffet.
+feedback|suggestion|Could you add an option to export reports as PDF?|Kan dere legge til et valg for å eksportere rapporter som PDF?
+feedback|praise|I love how quickly the pages load.|Jeg elsker hvor raskt sidene lastes inn.
+feedback|complaint|The latest update broke the search box again.|Den siste oppdateringen ødela søkefeltet igjen.
+feedback|suggestion|I would like to be able to change the font size.|Jeg vil gjerne kunne endre skriftstørrelsen.
+feedback|praise|Everything worked perfectly. Thank you!|Alt fungerte perfekt. Tusen takk!
+feedback|complaint|I waited two hours and nobody answered.|Jeg ventet i to timer uten at noen svarte.
+feedback|suggestion|Please consider adding a dark theme.|Vurder å legge til et mørkt tema.
+feedback|-|Which version is currently installed?|Hvilken versjon er installert nå?
+feedback|-|I work at the Oslo office.|Jeg jobber på kontoret i Oslo.
+feedback|-|How many seats does our plan include?|Hvor mange plasser inngår i abonnementet vårt?

@@ -1,0 +1,5 @@
+{"qtype":"choice","logits":[9,5],"target":[1,0]}
+{"qtype":"choice","logits":[5,1],"target":[1,0]}
+{"qtype":"choice","logits":[6,2],"target":[1,0]}
+{"qtype":"choice","logits":[7,3],"target":[0,1]}
+{"qtype":"choice","logits":[8,4],"target":[1,0]}

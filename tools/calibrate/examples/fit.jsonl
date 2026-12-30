@@ -1,0 +1,10 @@
+{"qtype":"choice","logits":[4,0],"target":[1,0]}
+{"qtype":"choice","logits":[0,4],"target":[0,1]}
+{"qtype":"choice","logits":[4,0],"target":[1,0]}
+{"qtype":"choice","logits":[0,4],"target":[0,1]}
+{"qtype":"choice","logits":[4,0],"target":[1,0]}
+{"qtype":"choice","logits":[0,4],"target":[0,1]}
+{"qtype":"choice","logits":[4,0],"target":[1,0]}
+{"qtype":"choice","logits":[0,4],"target":[0,1]}
+{"qtype":"choice","logits":[4,0],"target":[0,1]}
+{"qtype":"choice","logits":[0,4],"target":[1,0]}

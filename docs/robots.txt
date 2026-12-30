@@ -1,3 +1,0 @@
-User-agent: *
-Allow: /
-Sitemap: https://tgundhus.github.io/Veya/sitemap.xml

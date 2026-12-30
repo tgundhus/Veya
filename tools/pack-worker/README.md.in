@@ -1,0 +1,50 @@
+# Veya for Windows x64 · RC 3
+
+The Rust worker ranks options, scores questions and makes structured decisions on
+your computer. It receives requests through standard input. Closing input ends
+the session. It does not execute actions or download models.
+
+Verify the ZIP against the separately distributed SHA-256 digest, then extract
+the entire folder. `SHA256SUMS` lists the digest of each payload file.
+
+## First decision
+
+Use the included English checkpoint if present, or supply a trusted sequential
+Veya English export. Its directory must contain
+`model.onnx`, any associated external data, `tokenizer/tokenizer.json` and
+`rl_agent_config.json`. Keep the supplied
+runtime files together.
+
+Open a terminal in the extracted folder. Substitute full paths for both arguments.
+
+```text
+runtime\veya-worker.exe --model "D:\models\english" --runtime "D:\veya\runtime\onnxruntime.dll" --threads 2
+```
+
+After the ready line, enter a single JSON line.
+
+```json
+{"id":1,"op":"select","state":"I forgot my password.","instructions":"Which team should help?","options":[["payment","billing and charges"],["access","login and password problems"]]}
+```
+
+Check `reason` before using a choice. The worker can abstain. Keep the process
+open for subsequent requests. Add `--multilingual` followed by the absolute path
+to a second checkpoint to enable automatic language routing. See the
+[worker protocol](PROTOCOL.md) for limits and supported operations.
+
+## Selection policy
+
+The default policy requires confidence of at least 0.75 and consistent
+selection when the option order is reversed. A fallback response, low confidence,
+insufficient margin, conflicting winners, order sensitivity, invalid output or
+truncated input can leave a decision without a choice.
+
+## Attribution
+
+Veya is distributed under the [Apache License 2.0](LICENSE). The
+[Rust dependencies](Notices/Rust-crates.txt), [Rust standard library](Notices/Rust-library.txt)
+and [ONNX Runtime](Notices/ONNX-LICENSE.txt) have accompanying notices in
+[Notices](Notices/Packages.txt), including [third-party notices](Notices/ONNX-ThirdPartyNotices.txt).
+
+The x64 Visual C++ Runtime redistributable is copyright Microsoft Corporation.
+All rights reserved. See the [Microsoft license terms](https://visualstudio.microsoft.com/license-terms/vs2022-cruntime/).

@@ -1,0 +1,187 @@
+use serde_json::json;
+use veya_core::shortlist::{CachedEmbed, LayaShortlist, shortlist_choice, tournament};
+use veya_core::{Engine, Error, Presets, Question, QuestionSet};
+
+#[test]
+fn lexical_ranking_keeps_order_for_ties_and_skips_small_catalogs() {
+    let options = [("other", ""), ("login", "passord"), ("konto", "passord")];
+    let result = shortlist_choice("PASSORD?", "", &options, 2).unwrap();
+    assert_eq!(result.labels, ["login", "konto"]);
+    let scores = result.scores.unwrap();
+    assert_eq!(scores[0], scores[1]);
+    assert!((scores[0] - 0.5_f64.sqrt()).abs() < 1e-12);
+    let all = shortlist_choice("passord", "", &options, 3).unwrap();
+    assert!(all.passthrough);
+    assert_eq!(all.labels, ["other", "login", "konto"]);
+    assert!(all.scores.is_none());
+    let unique = shortlist_choice("åpne", "Hvilken?", &[("A", "ÅPNE"), ("B", "")], 1).unwrap();
+    assert_eq!(unique.labels, ["A"]);
+    assert!(shortlist_choice("a", "", &options, 0).is_err());
+    assert!(shortlist_choice("a", "", &[("A", "A"), ("A", "B")], 1).is_err());
+}
+
+#[test]
+fn embedding_ranking_uses_signed_cosines_and_a_caller_owned_cache() {
+    let cache = CachedEmbed::with_maxsize(
+        |texts| {
+            Ok(texts
+                .iter()
+                .map(|text| match text.as_str() {
+                    "opposite" => vec![-1.0],
+                    "missing" => vec![f64::NAN],
+                    "Which?\nhello" | "best: greeting" => vec![1.0],
+                    other => panic!("unexpected embedding input {other:?}"),
+                })
+                .collect())
+        },
+        4,
+    )
+    .unwrap();
+    let rank = |k| {
+        LayaShortlist::shortlist_choice(
+            &json!("hello"),
+            [("opposite", ""), ("missing", ""), ("best", "greeting")],
+            |texts| cache.embed(texts),
+            k,
+            Some(&json!("Which?")),
+        )
+        .unwrap()
+    };
+    assert_eq!(rank(3), ["opposite", "missing", "best"]);
+    assert_eq!(cache.cache_info().size, 0);
+    assert_eq!(rank(2), ["best", "missing"]);
+    assert_eq!(rank(1), ["best"]);
+    assert_eq!(cache.cache_info().hits, 4);
+    cache.cache_clear();
+    assert_eq!(cache.cache_info().size, 0);
+}
+
+#[test]
+fn balanced_elimination_preserves_description_and_membership() {
+    let options = [
+        ("A", "a"),
+        ("B", "b"),
+        ("C", "c"),
+        ("D", "d"),
+        ("E", "e"),
+        ("F", "f"),
+        ("G", "g"),
+    ];
+    let mut sizes = Vec::new();
+    let result = tournament(&options, 2, |groups| {
+        sizes.push(groups.iter().map(Vec::len).collect::<Vec<_>>());
+        assert!(groups.iter().flatten().all(|item| options.contains(item)));
+        Ok(groups
+            .iter()
+            .map(|group| group.last().unwrap().0.to_string())
+            .collect())
+    })
+    .unwrap();
+    assert_eq!(sizes, [vec![1, 2, 2, 2], vec![2, 2]]);
+    assert_eq!(result.labels, ["C", "G"]);
+    assert_eq!(result.rounds, 2);
+    assert_eq!(result.n, 7);
+    let all = tournament(&options, 7, |_| panic!("unnecessary round")).unwrap();
+    assert_eq!(all.rounds, 0);
+    assert_eq!(all.labels.len(), 7);
+}
+
+#[test]
+fn invalid_rounds_never_advance() {
+    let options = [("A", ""), ("B", ""), ("C", ""), ("D", "")];
+    assert!(tournament(&options, 1, |_| panic!("invalid group size")).is_err());
+    assert!(tournament(&[], 2, |_| panic!("empty catalog")).is_err());
+    assert!(matches!(
+        tournament(&options, 2, |_| Ok(vec!["A".into()])),
+        Err(Error::InvalidOutput)
+    ));
+    assert!(matches!(
+        tournament(&options, 2, |_| Ok(vec!["C".into(), "A".into()])),
+        Err(Error::InvalidOutput)
+    ));
+    assert!(matches!(
+        tournament(&options, 2, |_| Err(Error::Truncated)),
+        Err(Error::Truncated)
+    ));
+}
+
+#[test]
+fn equivalent_renderings_cannot_be_resolved_by_elimination() {
+    let options = [("inbox", "work"), ("personal", ""), ("inbox: work", "")];
+    assert!(matches!(
+        shortlist_choice("work", "Where?", &options, 1),
+        Err(Error::InvalidChoice(_))
+    ));
+    assert!(matches!(
+        tournament(&options, 2, |_| panic!("ambiguous input reached the model")),
+        Err(Error::InvalidChoice(_))
+    ));
+}
+
+#[test]
+fn presets_keep_their_typed_question_contract() {
+    let email = Presets::email(Some([("billing", "invoices"), ("support", "access")]));
+    assert_eq!(
+        email["category"]
+            .as_choice()
+            .unwrap()
+            .labels()
+            .collect::<Vec<_>>(),
+        ["billing", "support"]
+    );
+    assert!(email["is_spam"].as_noul().is_some());
+    assert!(email["urgency"].as_score().is_some());
+    assert!(Presets::triage()["intent"].as_choice().is_some());
+    assert!(Presets::guard()["prompt_injection"].as_noul().is_some());
+    assert!(Presets::moderation()["severity"].as_score().is_some());
+    assert!(Presets::router()["needs_tools"].as_noul().is_some());
+}
+
+#[test]
+#[ignore = "requires local English ONNX export and ONNX Runtime"]
+fn native_reductions_preserve_mixed_questions() -> Result<(), Error> {
+    let engine = Engine::open(
+        std::env::var_os("VEYA_TEST_MODEL").expect("set VEYA_TEST_MODEL"),
+        std::env::var_os("ORT_DYLIB_PATH").expect("set ORT_DYLIB_PATH"),
+        2.try_into().unwrap(),
+    )?;
+    let questions = QuestionSet::new()
+        .with(
+            "team",
+            Question::choice_labels("Which team?", ["access", "billing", "shipping", "sales"])?,
+        )?
+        .with("urgent", Question::noul("Is this urgent?", "no", "yes"))?;
+    let state = "Please refund the duplicate charge.";
+    let result = engine.predict_shortlist(
+        state,
+        &questions,
+        |texts| {
+            Ok(texts
+                .iter()
+                .map(|text| match text.as_str() {
+                    "shipping" | "access" => vec![0.0, 1.0],
+                    _ => vec![1.0, 0.0],
+                })
+                .collect())
+        },
+        2,
+    )?;
+    let ranking = &result.shortlist().unwrap()["team"];
+    assert_eq!(ranking.labels, ["billing", "sales"]);
+    assert!(result.get("urgent").unwrap().as_noul().is_some());
+    assert!(
+        ranking
+            .labels
+            .contains(&result.get("team").unwrap().as_choice().unwrap().choice)
+    );
+    let result = engine.predict_tournament(state, &questions, 2)?;
+    let bracket = &result.tournament().unwrap()["team"];
+    assert_eq!((bracket.n, bracket.rounds, bracket.labels.len()), (4, 1, 2));
+    assert!(
+        bracket
+            .labels
+            .contains(&result.get("team").unwrap().as_choice().unwrap().choice)
+    );
+    assert!(result.get("urgent").unwrap().as_noul().is_some());
+    Ok(())
+}
