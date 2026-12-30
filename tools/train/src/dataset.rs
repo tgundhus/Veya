@@ -1,5 +1,5 @@
-//! Ordered supervision and sequential model inputs. Use the same tokenizer, marker
-//! placement and state truncation as inference, including the most recent chat turns.
+//! Ordered supervision and sequential model inputs. Only supervise complete
+//! states that fit the same question and token budget used at inference.
 use laya::{HfTokenizer, LayaConfig, LayaTokenizer, Question, SequenceBuilder};
 use serde::de::{self, Deserialize, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
@@ -308,8 +308,8 @@ impl Definition {
     }
 }
 
-struct Encoder {
-    tokenizer: HfTokenizer,
+struct Encoder<T> {
+    tokenizer: T,
     config: LayaConfig,
     smoothing: f64,
 }
@@ -323,16 +323,26 @@ fn smooth(target: &mut [f32], fraction: f64) {
     }
 }
 
-impl Encoder {
+impl<T: LayaTokenizer> Encoder<T> {
     fn item(&self, state: &Value, question: &Question, target: Vec<f32>) -> Result<Item> {
+        // Laya's public builder truncates silently. Reserve one extra token
+        // to distinguish overflow from an exact fit in a single encoding.
+        // This catches both a lost text suffix and a dropped chat prefix.
         let (ids, positions) = SequenceBuilder::build(
             &self.tokenizer,
             state,
             question,
-            self.config.max_len,
+            self.config.max_len.saturating_add(1),
             self.config.head_max_len,
             state.is_array(),
         )?;
+        if ids.len() > self.config.max_len {
+            return Err(format!(
+                "question and state exceed the {}-token limit; shorten the example",
+                self.config.max_len
+            )
+            .into());
+        }
         if positions.len() != target.len() || positions.len() < 2 {
             return Err("not all training markers fit the sequence".into());
         }
@@ -451,11 +461,13 @@ impl Encoder {
         let question =
             Question::choice_labels("Classify the input into the correct category.", labels)?;
         rows.iter()
-            .map(|row| {
+            .enumerate()
+            .map(|(i, row)| {
                 let mut target = vec![0.0; count];
                 target[indices[row[label].trim()]] = 1.0;
                 smooth(&mut target, self.smoothing);
                 self.item(&Value::String(row[text].clone()), &question, target)
+                    .map_err(|err| format!("CSV record {}: {err}", i + 2).into())
             })
             .collect()
     }
@@ -572,7 +584,89 @@ pub fn load(model_dir: &Path, data: &Path, smoothing: f64) -> Result<Vec<Item>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use laya::SpecialTokens;
     use serde_json::json;
+
+    // Each fixture byte costs exactly one token, independent of model files.
+    struct Bytes(SpecialTokens);
+
+    impl LayaTokenizer for Bytes {
+        fn special(&self) -> &SpecialTokens {
+            &self.0
+        }
+
+        fn encode(&self, text: &str) -> laya::Result<Vec<u32>> {
+            Ok(text.bytes().map(u32::from).collect())
+        }
+    }
+
+    fn encoder() -> Encoder<Bytes> {
+        Encoder {
+            tokenizer: Bytes(SpecialTokens {
+                pad_id: 256,
+                cls_id: 257,
+                sep_id: 258,
+                mask_id: 259,
+                unk_id: 260,
+                mask_token: "[MASK]".into(),
+            }),
+            config: LayaConfig::parse("{}").unwrap(),
+            smoothing: 0.,
+        }
+    }
+
+    #[test]
+    fn exact_fit_preserves_ids_but_a_one_token_overflow_rejects_the_label() {
+        let mut enc = encoder();
+        let q = Question::choice_labels("Which team?", ["billing", "delivery"]).unwrap();
+        let state = json!("Route the request");
+        let full = enc.item(&state, &q, vec![1., 0.]).unwrap();
+        enc.config.max_len = full.ids.len();
+        let exact = enc.item(&state, &q, vec![1., 0.]).unwrap();
+        assert_eq!(exact.ids, full.ids);
+        assert_eq!(exact.positions, full.positions);
+        for (suffix, target) in [
+            ("!", vec![1., 0.]),
+            (" to billing", vec![1., 0.]),
+            (" to delivery", vec![0., 1.]),
+        ] {
+            let oversized = json!(format!("Route the request{suffix}"));
+            let err = enc.item(&oversized, &q, target).unwrap_err();
+            assert!(err.to_string().contains("token limit"));
+        }
+    }
+
+    #[test]
+    fn chat_must_retain_the_oldest_turn_even_when_the_newest_fits() {
+        let mut enc = encoder();
+        let mut row = json!({
+            "state":["I paid twice", "Please help"],
+            "questions":{"q":{"type":"noul","instructions":"Billing?"}},
+            "expected":{"q":true}
+        });
+        let mut items = Vec::new();
+        enc.json_row(&row, &mut items).unwrap();
+        enc.config.max_len = items[0].ids.len();
+        enc.json_row(&row, &mut items).unwrap();
+        assert_eq!(items[0].ids, items[1].ids);
+        row["state"][0] = json!("I paid twice!");
+        let err = enc.json_row(&row, &mut items).unwrap_err();
+        assert!(err.to_string().contains("token limit"));
+        assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn csv_reports_the_record_that_would_be_clipped() {
+        let mut enc = encoder();
+        let csv = "text,label\npaid,billing\nsent,delivery";
+        enc.config.max_len = enc.csv(csv).unwrap()[0].ids.len();
+        assert_eq!(enc.csv(csv).unwrap().len(), 2);
+        let err = enc
+            .csv("text,label\npaid,billing\nsent!,delivery")
+            .unwrap_err();
+        assert!(err.to_string().starts_with("CSV record 3:"));
+        assert!(err.to_string().contains("token limit"));
+    }
 
     #[test]
     fn smoothing_distributes_mass_over_the_current_options() {

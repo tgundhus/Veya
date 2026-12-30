@@ -79,6 +79,11 @@ Use one JSON object per line. See the [training file](examples/train.jsonl)
 and [validation file](examples/heldout.jsonl). Each row supplies a state,
 a catalog of questions and the expected answer for each supervised question.
 
+The head trainer and full encoder trainer reject a row when the state would
+lose tokens after the question is encoded. This applies to both training and
+validation. Shorten the reported JSONL line or CSV record and keep the
+information that determines its label. Exact fits are accepted.
+
 | Question | Criteria | Target |
 |---|---|---|
 | `choice` | Label to description map | Label |
