@@ -1,20 +1,27 @@
 //! Assemble the offline Windows worker from an allowlist without executing inputs.
 #![forbid(unsafe_code)]
 
+mod models;
+mod standalone;
 mod tools;
 
+use models::{Model, Weights};
 use regex::bytes::Regex;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{Cursor, Read, Write};
+use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use zip::{CompressionMethod, DateTime, ZipWriter, write::SimpleFileOptions};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Files = BTreeMap<String, Vec<u8>>;
-const STEM: &str = "veya-rust-windows-x64-rc1";
+const STEM: &str = "veya-rust-windows-x64-rc2";
+const USAGE: &str = "pack-veya-worker --output DIR [--tools DIR]
+  (--runtime DIR | --worker EXE --onnx NUGET_DIR --vc-runtime DIR)
+  [--model DIR --model-notice FILE [--multilingual DIR --multilingual-notice FILE]]";
 const LIMIT: u64 = 32 * 1024 * 1024;
 const LIBS: &[(&str, &str)] = &[
     (
@@ -58,14 +65,18 @@ fn digest(data: &[u8]) -> String {
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {
+    read_limited(path, LIMIT)
+}
+
+fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let metadata = path
         .symlink_metadata()
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    if !metadata.is_file() || !(1..=LIMIT).contains(&metadata.len()) {
+    if !metadata.is_file() || !(1..=limit).contains(&metadata.len()) {
         return Err(format!("Invalid package input {}", path.display()).into());
     }
     let mut data = Vec::new();
-    File::open(path)?.take(LIMIT + 1).read_to_end(&mut data)?;
+    File::open(path)?.take(limit + 1).read_to_end(&mut data)?;
     if data.len() as u64 != metadata.len() {
         return Err(format!("Input changed during packaging: {}", path.display()).into());
     }
@@ -114,20 +125,103 @@ fn check_paths(files: &Files) -> Result<()> {
     Ok(())
 }
 
-fn collect(runtime: &Path, binaries: Option<&Path>) -> Result<Files> {
-    let notices = runtime.join("Notices");
-    for dir in [runtime, &notices] {
-        if !dir.symlink_metadata()?.is_dir() {
-            return Err(format!("Expected a directory at {}", dir.display()).into());
+fn directory(dir: &Path) -> Result<()> {
+    if !dir.symlink_metadata()?.is_dir() {
+        return Err(format!("Expected a directory at {}", dir.display()).into());
+    }
+    Ok(())
+}
+
+enum Source {
+    Runtime(PathBuf),
+    Local {
+        worker: PathBuf,
+        onnx: PathBuf,
+        vc: PathBuf,
+    },
+}
+
+struct Options {
+    source: Source,
+    output: PathBuf,
+    binaries: Option<PathBuf>,
+    english: Option<Model>,
+    multilingual: Option<Model>,
+}
+
+fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
+    let mut paths = BTreeMap::new();
+    while let Some(arg) = args.next() {
+        let flag = arg.into_string().map_err(|_| USAGE)?;
+        let value = args
+            .next()
+            .filter(|s| !s.is_empty() && !s.to_string_lossy().starts_with("--"))
+            .ok_or(USAGE)?;
+        if paths.insert(flag, PathBuf::from(value)).is_some() {
+            return Err(USAGE.into());
         }
     }
+    let source = match paths.remove("--runtime") {
+        Some(dir) => Source::Runtime(dir),
+        None => Source::Local {
+            worker: paths.remove("--worker").ok_or(USAGE)?,
+            onnx: paths.remove("--onnx").ok_or(USAGE)?,
+            vc: paths.remove("--vc-runtime").ok_or(USAGE)?,
+        },
+    };
+    let mut model = |flag: &str| -> Result<Option<Model>> {
+        match (paths.remove(flag), paths.remove(&format!("{flag}-notice"))) {
+            (None, None) => Ok(None),
+            (Some(dir), Some(notice)) => Ok(Some(Model { dir, notice })),
+            _ => Err(format!("Pair {flag} DIR with {flag}-notice FILE").into()),
+        }
+    };
+    let english = model("--model")?;
+    let multilingual = model("--multilingual")?;
+    if multilingual.is_some() && english.is_none() {
+        return Err("Include --model before adding a multilingual export".into());
+    }
+    let output = paths.remove("--output").ok_or(USAGE)?;
+    let binaries = paths.remove("--tools");
+    if !paths.is_empty() {
+        return Err(USAGE.into());
+    }
+    Ok(Options {
+        source,
+        output,
+        binaries,
+        english,
+        multilingual,
+    })
+}
+
+fn collect(options: &Options) -> Result<(Files, Weights)> {
+    let (worker, library, vc) = match &options.source {
+        Source::Runtime(dir) => {
+            directory(dir)?;
+            (
+                dir.join("veya-worker.exe"),
+                dir.join("onnxruntime.dll"),
+                dir,
+            )
+        }
+        Source::Local { worker, onnx, vc } => {
+            directory(onnx)?;
+            directory(vc)?;
+            (
+                worker.clone(),
+                onnx.join("runtimes/win-x64/native/onnxruntime.dll"),
+                vc,
+            )
+        }
+    };
     let mut files = Files::new();
-    let worker = read(&runtime.join("veya-worker.exe"))?;
+    let worker = read(&worker)?;
     if !native(&worker, false) {
         return Err("Expected a native x64 worker".into());
     }
     files.insert("runtime/veya-worker.exe".into(), worker);
-    if let Some(dir) = binaries {
+    if let Some(dir) = &options.binaries {
         tools::binaries(dir, &mut files)?;
     }
     for &(name, pin) in LIBS {
@@ -139,12 +233,37 @@ fn collect(runtime: &Path, binaries: Option<&Path>) -> Result<Files> {
         {
             continue;
         }
-        let data = read(&runtime.join(name))?;
+        let data = if name == "onnxruntime.dll" {
+            read(&library)?
+        } else {
+            read(&vc.join(name))?
+        };
         if !native(&data, true) || digest(&data) != pin {
             return Err(format!("Unexpected library {name}. Review the runtime pins.").into());
         }
         files.insert(format!("runtime/{name}"), data);
     }
+    match &options.source {
+        Source::Runtime(dir) => runtime_notices(&dir.join("Notices"), &mut files)?,
+        Source::Local { onnx, .. } => standalone::notices(onnx, &mut files)?,
+    }
+    let mut weights = Weights::new();
+    let mut guide = include_str!("../README.md.in").to_owned();
+    if let Some(model) = &options.english {
+        model.add("english", &mut files, &mut weights)?;
+        guide.push_str("\n## Included checkpoints\n\nUse the absolute path to models/english for --model. See the [English notice](models/english/NOTICE.txt).\n");
+    }
+    if let Some(model) = &options.multilingual {
+        model.add("multilingual", &mut files, &mut weights)?;
+        guide.push_str("For automatic language routing, pass the absolute path to models/multilingual with --multilingual. See the [multilingual notice](models/multilingual/NOTICE.txt).\n");
+    }
+    add_docs(&mut files, guide, options.binaries.is_some())?;
+    check_paths(&files)?;
+    Ok((files, weights))
+}
+
+fn runtime_notices(notices: &Path, files: &mut Files) -> Result<()> {
+    directory(notices)?;
     for name in NOTICES {
         files.insert(format!("Notices/{name}"), read(&notices.join(name))?);
     }
@@ -168,13 +287,18 @@ fn collect(runtime: &Path, binaries: Option<&Path>) -> Result<Files> {
         return Err("Missing native package notices".into());
     }
     files.insert("Notices/Packages.txt".into(), selected.into_bytes());
+    Ok(())
+}
+
+fn add_docs(files: &mut Files, mut guide: String, with_tools: bool) -> Result<()> {
     files.insert(
         "LICENSE".into(),
         include_bytes!("../../../LICENSE").to_vec(),
     );
-    let mut guide = include_str!("../README.md.in").to_owned();
-    if binaries.is_some() {
-        let notices = tools::notices(std::str::from_utf8(&files["Notices/Rust-crates.txt"])?)?;
+    if with_tools {
+        let notices = tools::notices(Some(std::str::from_utf8(
+            &files["Notices/Rust-crates.txt"],
+        )?))?;
         files.insert("Notices/Tools.txt".into(), notices);
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -199,54 +323,82 @@ fn collect(runtime: &Path, binaries: Option<&Path>) -> Result<Files> {
     let protocol = include_str!("../../../veya-rust/PROTOCOL.md")
         .replace("(../docs/selection.md)", "(README.md#selection-policy)");
     files.insert("PROTOCOL.md".into(), protocol.into_bytes());
-    check_paths(&files)?;
-    Ok(files)
+    Ok(())
 }
 
-fn archive(mut files: Files) -> Result<Vec<u8>> {
-    let mut checksums = String::new();
-    for (name, data) in &files {
-        checksums.push_str(&format!("{}  {name}\n", digest(data)));
-    }
-    files.insert("SHA256SUMS".into(), checksums.into_bytes());
-    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+fn archive<W: Write + Seek>(files: Files, weights: Weights, output: W) -> Result<W> {
+    let mut zip = ZipWriter::new(output);
+    let options = SimpleFileOptions::default()
+        .last_modified_time(DateTime::default())
+        .compression_method(CompressionMethod::Deflated)
+        .compression_level(Some(6))
+        .unix_permissions(0o644);
+    let mut hashes = BTreeMap::new();
     for (name, data) in files {
-        let options = SimpleFileOptions::default()
-            .last_modified_time(DateTime::default())
-            .compression_method(CompressionMethod::Deflated)
-            .compression_level(Some(6))
-            .unix_permissions(if name.ends_with(".exe") { 0o755 } else { 0o644 });
-        zip.start_file(format!("{STEM}/{name}"), options)?;
+        let mode = if name.ends_with(".exe") { 0o755 } else { 0o644 };
+        zip.start_file(format!("{STEM}/{name}"), options.unix_permissions(mode))?;
         zip.write_all(&data)?;
+        hashes.insert(name, digest(&data));
     }
-    Ok(zip.finish()?.into_inner())
+    let mut buffer = vec![0; 256 * 1024];
+    for (name, (mut input, size)) in weights {
+        let stored = SimpleFileOptions::default()
+            .last_modified_time(DateTime::default())
+            .compression_method(CompressionMethod::Stored)
+            .large_file(size >= u64::from(u32::MAX))
+            .unix_permissions(0o644);
+        zip.start_file(format!("{STEM}/{name}"), stored)?;
+        let mut hash = Sha256::new();
+        let mut left = size;
+        while left != 0 {
+            let count = left.min(buffer.len() as u64) as usize;
+            input.read_exact(&mut buffer[..count])?;
+            hash.update(&buffer[..count]);
+            zip.write_all(&buffer[..count])?;
+            left -= count as u64;
+        }
+        if input.read(&mut buffer[..1])? != 0 {
+            return Err(format!("{name} changed during packaging").into());
+        }
+        hashes.insert(name, format!("{:x}", hash.finalize()));
+    }
+    zip.start_file(format!("{STEM}/SHA256SUMS"), options)?;
+    for (name, hash) in hashes {
+        writeln!(zip, "{hash}  {name}")?;
+    }
+    Ok(zip.finish()?)
 }
 
 fn main() -> Result<()> {
-    let usage = "Usage: pack-veya-worker --runtime <Glide/runtime> --output <directory> [--tools <target/release>]";
-    let mut args = env::args_os().skip(1);
-    let (mut runtime, mut output, mut binaries) = (None, None, None);
-    while let Some(arg) = args.next() {
-        let value = PathBuf::from(args.next().ok_or(usage)?);
-        match arg.to_str() {
-            Some("--runtime") if runtime.is_none() => runtime = Some(value),
-            Some("--output") if output.is_none() => output = Some(value),
-            Some("--tools") if binaries.is_none() => binaries = Some(value),
-            _ => return Err(usage.into()),
-        }
+    let args = env::args_os().skip(1);
+    if args.len() == 1
+        && matches!(
+            env::args_os().nth(1).as_deref().and_then(|s| s.to_str()),
+            Some("-h" | "--help")
+        )
+    {
+        println!("{USAGE}");
+        return Ok(());
     }
-    let out = output.ok_or(usage)?;
-    let data = archive(collect(&runtime.ok_or(usage)?, binaries.as_deref())?)?;
+    let options = parse(args)?;
+    let out = &options.output;
     let name = format!("{STEM}.zip");
-    let checksum = format!("{}  {name}\n", digest(&data));
-    fs::create_dir_all(&out)?;
+    fs::create_dir_all(out)?;
     let path = out.join(&name);
     let sidecar = out.join(format!("{name}.sha256"));
+    if path.try_exists()? || sidecar.try_exists()? {
+        return Err("Choose a fresh output directory to preserve the existing release".into());
+    }
+    let (files, weights) = collect(&options)?;
     // Never replace an existing distribution. Roll back only files created here.
     let mut file = File::create_new(&path)?;
-    let mut write = || -> std::io::Result<()> {
-        file.write_all(&data)?;
+    let write = || -> Result<String> {
+        archive(files, weights, BufWriter::new(&mut file))?.flush()?;
         file.sync_all()?;
+        file.rewind()?;
+        let mut hash = Sha256::new();
+        io::copy(&mut file, &mut hash)?;
+        let checksum = format!("{:x}  {name}\n", hash.finalize());
         let mut sum = File::create_new(&sidecar)?;
         if let Err(e) = sum
             .write_all(checksum.as_bytes())
@@ -254,15 +406,15 @@ fn main() -> Result<()> {
         {
             drop(sum);
             let _ = fs::remove_file(&sidecar);
-            return Err(e);
+            return Err(e.into());
         }
-        Ok(())
+        Ok(checksum)
     };
-    if let Err(e) = write() {
-        drop(file);
+    let result = write();
+    drop(file);
+    let checksum = result.inspect_err(|_| {
         let _ = fs::remove_file(path);
-        return Err(e.into());
-    }
+    })?;
     print!("{checksum}");
     Ok(())
 }
@@ -270,6 +422,30 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn either_prepared_runtime_or_complete_independent_sources() {
+        let args = |s: &str| parse(s.split_whitespace().map(OsString::from));
+        let local = "--worker worker --onnx nuget --vc-runtime vc --output dist";
+        assert!(matches!(args(local).unwrap().source, Source::Local { .. }));
+        assert!(matches!(
+            args("--runtime deps --output dist").unwrap().source,
+            Source::Runtime(_)
+        ));
+        assert!(args(&format!("{local} --model en --model-notice notice --multilingual multi --multilingual-notice notice")).is_ok());
+        for extra in [
+            "--runtime deps",
+            "--model en",
+            "--model-notice notice",
+            "--multilingual m --multilingual-notice n",
+            "--worker duplicate",
+            "--tools --output",
+        ] {
+            assert!(args(&format!("{local} {extra}")).is_err());
+        }
+        assert!(args("--worker worker --onnx nuget --output dist").is_err());
+    }
 
     #[test]
     fn pe_must_match_target_and_have_no_clr() {
@@ -303,14 +479,37 @@ mod tests {
     #[test]
     fn deterministic_zip_covers_each_payload() -> Result<()> {
         let files = Files::from([("LICENSE".into(), b"abc".to_vec())]);
-        let bytes = archive(files.clone())?;
-        assert_eq!(bytes, archive(files)?);
+        let pack = |files| archive(files, Weights::new(), Cursor::new(Vec::new()));
+        let bytes = pack(files.clone())?.into_inner();
+        assert_eq!(bytes, pack(files)?.into_inner());
         let mut zip = zip::ZipArchive::new(Cursor::new(bytes))?;
         assert_eq!(zip.len(), 2);
         let mut sums = String::new();
         zip.by_name(&format!("{STEM}/SHA256SUMS"))?
             .read_to_string(&mut sums)?;
         assert_eq!(sums, format!("{}  LICENSE\n", digest(b"abc")));
+        Ok(())
+    }
+
+    #[test]
+    fn streamed_payloads_are_accounted_for_and_length_checked() -> Result<()> {
+        let bytes = include_bytes!("../../../LICENSE");
+        let pack = |size: u64| -> Result<Vec<u8>> {
+            let input = File::open(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../LICENSE"))?;
+            let weights = Weights::from([("models/english/model.onnx.data".into(), (input, size))]);
+            Ok(archive(Files::new(), weights, Cursor::new(Vec::new()))?.into_inner())
+        };
+        let size = bytes.len() as u64;
+        assert!(pack(size - 1).is_err());
+        assert!(pack(size + 1).is_err());
+        let mut zip = zip::ZipArchive::new(Cursor::new(pack(size)?))?;
+        let mut sums = String::new();
+        zip.by_name(&format!("{STEM}/SHA256SUMS"))?
+            .read_to_string(&mut sums)?;
+        assert_eq!(
+            sums,
+            format!("{}  models/english/model.onnx.data\n", digest(bytes))
+        );
         Ok(())
     }
 }

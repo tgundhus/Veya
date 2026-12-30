@@ -1,41 +1,88 @@
-# Package the Rust worker
+# Package Veya for Windows x64
 
-From the repository root, set the two paths in this command to the verified
-Glide runtime folder and a distribution folder.
+The worker kit builds independently from the Veya checkout, a local ONNX
+Runtime package, the Visual C++ runtime DLLs and a populated Cargo cache.
+Choose a fresh output folder. Each variant writes
+`veya-rust-windows-x64-rc2.zip` and its `.sha256` sidecar.
 
-```text
-cargo run --manifest-path tools/pack-worker/Cargo.toml --locked --release -- --runtime path/to/Glide/runtime --output dist
+## Build from local inputs
+
+Use PowerShell from the repository root with the x64 MSVC Rust toolchain.
+Set `$vc` to a local directory containing the x64 14.44.35211.0 versions of
+`msvcp140.dll`, `msvcp140_1.dll`, `vcruntime140.dll` and `vcruntime140_1.dll`.
+Include `vcomp140.dll` there if a packaged binary references it. Set `$onnx`
+to the unpacked Microsoft.ML.OnnxRuntime 1.30.0 NuGet package containing
+`runtimes/win-x64/native/onnxruntime.dll`, `LICENSE` and `ThirdPartyNotices.txt`.
+
+```powershell
+$vc = 'D:\dependencies\msvc-x64'
+$onnx = "$HOME\.nuget\packages\microsoft.ml.onnxruntime\1.30.0"
+$target = Join-Path $PWD '.tmp\veya-kit\target'
+$env:CARGO_ENCODED_RUSTFLAGS = @(
+    "--remap-path-prefix=$PWD=/veya"
+    "--remap-path-prefix=$HOME=/home"
+) -join [char]31
+cargo build --bin veya-worker --release --locked --offline --target-dir $target
+$inputs = @('--worker', "$target\release\veya-worker.exe", '--onnx', $onnx, '--vc-runtime', $vc)
+cargo run --manifest-path tools/pack-worker/Cargo.toml --locked --release --offline -- @inputs --output dist\worker
 ```
 
-The packager reads a release build of `veya-worker.exe`, pinned Windows x64
-libraries and notices from the supplied runtime. Build the worker with compiler
-paths remapped before packaging. Inputs are never executed. The ZIP contains
-the [protocol](../../veya-rust/PROTOCOL.md), offline usage notes, the
-[license](../../LICENSE), runtime files, notices and payload checksums.
-Model weights are distributed separately. The ZIP and its SHA-256 sidecar
-must both have unused names in the output folder.
+The packager checks native x64 format, pinned DLL and ONNX notice hashes,
+and embedded profile paths. It generates notices from locked offline Cargo
+metadata and the current Rust toolchain. Use the same toolchain to build
+the binaries and package them. Keep its `share/doc/rust` copyright and
+license files installed. The packager never launches the input binaries.
 
-## Include the local tools
+## Include models or tools
 
-To ship model export, fine-tuning, calibration, loopback HTTP and MCP support,
-build the tools from this checkout and pass their release directory. Keep
-the same path remapping flags used to build the worker.
+The worker-only command above leaves model selection to the recipient.
+To include inference models, supply a trusted sequential ONNX export and a
+UTF-8 attribution notice for each model you have permission to distribute.
+Each notice should identify the source, version, modifications and license.
+The multilingual model is optional. Remove the second pair of arguments
+to package English alone.
 
-```text
-cargo build --manifest-path tools/Cargo.toml --workspace --bins --release --locked --offline
-cargo run --manifest-path tools/pack-worker/Cargo.toml --release --locked --offline -- --runtime path/to/Glide/runtime --output dist --tools tools/target/release
+```powershell
+$models = @(
+    '--model', 'D:\models\english', '--model-notice', 'D:\models\english-notice.txt'
+    '--multilingual', 'D:\models\multilingual', '--multilingual-notice', 'D:\models\multilingual-notice.txt'
+)
+cargo run --manifest-path tools/pack-worker/Cargo.toml --locked --release --offline -- @inputs @models --output dist\bilingual
 ```
 
-If `CARGO_TARGET_DIR` is set, substitute its `release` directory for
-`tools/target/release`. The packager expects all five native executables.
-It reads the locked Windows dependency graph using offline Cargo metadata,
-checks the shared notices supplied with the runtime, and adds the other
-license texts to `Notices/Tools.txt`. The ZIP includes synthetic data
-and commands to exercise the tools.
+Use the [Veya exporter](../model/README.md) layout. The kit includes
+`model.onnx`, `tokenizer/tokenizer.json`, `rl_agent_config.json` and the
+supplied `NOTICE.txt` under `models/english` or `models/multilingual`.
+Tokenizers can be up to 128 MiB. The kit preserves optional
+`tokenizer/tokenizer_config.json` settings, using the root-level
+`tokenizer_config.json` only when the nested file is absent.
+The packager reads the external tensor offsets and lengths for
+`model.onnx.data` and, when referenced, `scorer.bin`. It requires an exact
+file length for each and streams the bytes into the ZIP. Training graphs,
+raw checkpoints, logs and unrelated files stay out of the kit.
 
-Choose the worker-only or the tools build before publishing. Both use
-`veya-rust-windows-x64-rc1.zip`.
+For model export, scorer fine-tuning, calibration, loopback HTTP and MCP,
+build all five tools and add `--tools` to either command. The kit also includes
+their notices, synthetic examples and usage instructions.
 
-For an offline build with a populated Cargo cache, add `--offline` before
-`--release`. Run the local checks with
-`cargo test --manifest-path tools/pack-worker/Cargo.toml --locked`.
+```powershell
+cargo build --manifest-path tools/Cargo.toml --workspace --bins --release --locked --offline --target-dir $target
+cargo run --manifest-path tools/pack-worker/Cargo.toml --locked --release --offline -- @inputs --tools "$target\release" --output dist\tools
+```
+
+## Reuse a prepared runtime
+
+If you already have a verified worker runtime with its `Notices` folder,
+replace `@inputs` with `--runtime DIR`. The same optional tools and models
+work with either layout.
+
+```powershell
+cargo run --manifest-path tools/pack-worker/Cargo.toml --locked --release --offline -- --runtime D:\staging\runtime --output dist\prepared
+```
+
+The kit contains the [protocol](../../veya-rust/PROTOCOL.md), offline
+instructions, [license](../../LICENSE), notices and `SHA256SUMS`. Run
+`cargo test --manifest-path tools/pack-worker/Cargo.toml --locked --offline`
+for packaging checks. Before distributing model weights, extract the ZIP
+and run a real [decision](../../LOCAL_SETUP.md#make-a-decision) with its
+worker, DLL and model directory.

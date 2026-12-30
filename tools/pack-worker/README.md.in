@@ -1,4 +1,4 @@
-# Veya for Windows x64 · RC 1
+# Veya for Windows x64 · RC 2
 
 The Rust worker ranks options, scores questions and makes structured decisions on
 your computer. It receives requests through standard input. Closing input ends
@@ -9,9 +9,10 @@ the entire folder. `SHA256SUMS` lists the digest of each payload file.
 
 ## First decision
 
-Provide a trusted sequential Veya English checkpoint. Its directory must contain
+Use the included English checkpoint if present, or supply a trusted sequential
+Veya English export. Its directory must contain
 `model.onnx`, any associated external data, `tokenizer/tokenizer.json` and
-`rl_agent_config.json`. Weights are distributed separately. Keep the supplied
+`rl_agent_config.json`. Keep the supplied
 runtime files together.
 
 Open a terminal in the extracted folder. Substitute full paths for both arguments.
