@@ -23,12 +23,10 @@ body:
     attributes:
       label: Steps to reproduce
       description: The smallest script or sequence that shows the problem.
-      render: python
+      render: rust
       placeholder: |
-        import veya
-
-        agent = veya.load("convaiinnovations/laya")
-        print(agent.system_one("...", {"q": {"type": "noul", "instructions": "?"}}))
+        let policy = veya_core::ChoicePolicy::default();
+        // Include a minimal synthetic request.
     validations:
       required: true
 
@@ -45,15 +43,15 @@ body:
     id: veya-version
     attributes:
       label: Veya version
-      description: The output of `python -c "import veya; print(veya.__version__)"`.
+      description: The version of veya-core or the Git revision.
     validations:
       required: true
 
   - type: input
-    id: python-version
+    id: rust-version
     attributes:
-      label: Python version
-      placeholder: "3.12.4"
+      label: Rust version
+      placeholder: "rustc 1.92.0"
     validations:
       required: true
 
@@ -75,8 +73,6 @@ body:
       label: Device or backend
       options:
         - CPU
-        - CUDA
-        - MPS (Apple silicon)
         - ONNX Runtime
         - Other
     validations:

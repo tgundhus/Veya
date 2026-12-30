@@ -1,0 +1,3 @@
+{"state":"How do I reset my login credentials?","questions":{"route":{"type":"choice","instructions":"Which team should handle this request?","criteria":{"billing":"payments and invoices","access":"passwords and login problems"}}},"expected":{"route":"access"}}
+{"state":"Could you refund my subscription?","questions":{"refund":{"type":"noul","instructions":"Is the customer asking for a refund?"}},"expected":{"refund":true}}
+{"state":"I can use the app but the export feature has stopped working.","questions":{"severity":{"type":"score","instructions":"How severe is the issue?","criteria":["cosmetic inconvenience","feature unavailable","service down for everyone"]}},"expected":{"severity":1}}

@@ -8,6 +8,9 @@ credibility: "Every number links to a script and a raw result in research/, or t
 
 # Consistency and speed work, September 2026
 
+The [30 December upstream review](upstream-review-2026-12-30.md) covers the local Rust
+selector and checkpoint lifecycle fixes adopted from Laya 0.7.1.
+
 The [production capabilities report](production-capabilities-2026-11-05.md) records
 verified replay, cache-aware HTTP scheduling, cross-SDK routing, release qualification
 and the fully local MCP code interface.

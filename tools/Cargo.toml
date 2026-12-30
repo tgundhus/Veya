@@ -1,0 +1,4 @@
+[workspace]
+members = ["calibrate", "mcp", "model", "serve", "train", "worker-io"]
+exclude = ["pack-worker"]
+resolver = "3"

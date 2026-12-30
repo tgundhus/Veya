@@ -7,12 +7,15 @@ Context for AI coding assistants (Claude Code, Codex, Cursor, Copilot, Gemini CL
 ## Do NOT
 
 - Introduce a dependency on a hosted service or external API. Features must run in the user's own process or on their own hardware; a feature that only works against a hosted backend belongs in a separate integration, not here.
-- Change the public API without updating `tests/test_hooks_api.py` in the same pull request — that suite is the API contract.
+- Change the public API without updating the relevant contract tests under `veya-rust/tests/` in the same pull request. Hook behavior lives in `hooks.rs` and the private protocol is documented in `veya-rust/PROTOCOL.md`.
 - Skip the CI gates before declaring a change done:
 
   ```bash
-  ruff check veya/ laya/ --select=E9,F63,F7,F82,F401,F811 --line-length=120
-  python -m compileall -q veya/ laya/ tests/
+  cargo fmt --all -- --check
+  cargo clippy --locked --all-targets -- -D warnings
+  cargo test --locked --all-targets
+  cargo test --locked --doc
+  cargo build --locked --release
   ```
 
 - Reformat files wholesale, reorder imports, or "modernize" surrounding code. Match the style of the file being edited; a diff full of formatting noise gets a change rejected.
@@ -24,13 +27,11 @@ Context for AI coding assistants (Claude Code, Codex, Cursor, Copilot, Gemini CL
 
 | Editing | Read | Check |
 |---|---|---|
-| `veya/` core | — | plain script suites: `python tests/test_router.py`, `tests/test_criteria.py`, `tests/test_hooks.py`, `tests/test_hooks_api.py` |
-| server path | `tests/test_serve.py` | `python -m pytest tests/test_serve.py` (skips when the `serve` extra is missing) |
-| ONNX path | `tests/test_onnx.py` | `python -m pytest tests/test_onnx.py` (skips when the `onnx` extra is missing) |
-| fast/local paths | `tests/test_fast.py`, `tests/test_local_e2e.py`, `tests/test_mcp_local_e2e.py` | need CUDA or checkpoints under `~/veya_models`; skipped otherwise |
-| docs, docstrings in `veya/` | `docs/`, `docs/.nav.yml` for page order | `pip install -r requirements-docs.txt`, then `zensical build --strict --clean` with no `griffe:` lines in the output |
-
-Optional extras are declared in `pyproject.toml` (`serve`, `fast`, `onnx`, `langchain`, `langgraph`); install only what the change needs.
+| `veya-rust/src/` | [Library](veya-rust/README.md) | Run the workspace gates above. |
+| Worker and CLI | [Protocol](veya-rust/PROTOCOL.md) | Check framing, invalid inputs, abstentions, language routing and session resets. |
+| Model integration | [Local setup](LOCAL_SETUP.md) | Set `VEYA_TEST_MODEL` and `ORT_DYLIB_PATH`, then run `cargo test --release --locked --all-targets -- --include-ignored --test-threads=1`. |
+| Windows distribution | [Packager](tools/pack-worker/README.md) | Run the format, Clippy, test and build gates in `tools/pack-worker`, which has its own lockfile. |
+| Documentation | [Contributing](CONTRIBUTING.md) | Run `cargo doc --locked --no-deps` and `cargo test --locked --doc`. |
 
 ## Pull requests
 

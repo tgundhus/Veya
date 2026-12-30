@@ -1,3 +1,10 @@
+.tmp/
+target/
+**/[Oo]bj/
+**/bin/Debug/
+**/bin/Release/
+.gradle/
+.work/
 __pycache__/
 *.pyc
 *.pyo
@@ -35,12 +42,12 @@ node_modules/
 .ruff_cache/
 .idea/
 
-# local setup artifacts from setup_veya.sh: ~2.3 GB of checkpoint weights and the download caches
+# Local checkpoints and download caches
 models/
 .hf-cache/
 .pip-cache/
 
-# outputs written by the research/scripts harnesses; curated runs live in research/results/
+# Historic local research runs
 research/*_benchmark_results.json
 
 # output of a local notebook run (Kaggle uses /kaggle/working)
@@ -52,16 +59,14 @@ session-*.md
 *-session.md
 .claude-session*
 
-# veya-ts: exported weights (regenerate via veya-ts/scripts/export_onnx.py)
+# Exported weights
 model-*/
 *.onnx
 *.onnx.data
 
-# veya-ts: build output + deps
+# Keep previous local build outputs private
 veya-ts/dist/
-node_modules/
-
-# uv lockfile (repo pins via pip/venv, not uv)
+uv.lockfile (repo pins via pip/venv, not uv)
 uv.lock
 
 # agent process docs (specs/plans) - not shipped
@@ -82,13 +87,9 @@ credentials.json
 [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-*-local-command-*.txt
 *-local-command-*.txt
 
-# Documentation site build output (zensical build)
+# Documentation build output
 site/
 
 # ruff's cache, and the JSON the research harnesses write on every run
 .ruff_cache/
 research/*_benchmark_results.json
-
-# local checkpoint weights, kept out of the tree
-# (fetch them with: python verify/checkpoints.py --fetch)
-models/

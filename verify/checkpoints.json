@@ -1,7 +1,7 @@
 {
   "repo": "convaiinnovations/laya",
   "revision": "1c5edc17a7acd8701df6fc341c0d179f1c62c982",
-  "note": "Weights the examples and verification scripts expect. Fetch at this revision, then verify: .venv/bin/python verify/checkpoints.py --fetch",
+  "note": "Use the pinned revision and check bytes and SHA-256 before export. The English and multilingual weights match the Rust export fixtures. Typed decisions is listed for reference only. Paths are relative to a local checkpoint store.",
   "checkpoints": [
     {
       "name": "english",

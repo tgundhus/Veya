@@ -1,0 +1,15 @@
+[package]
+name = "veya-train"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+laya = { package = "laya-onnx", git = "https://github.com/NandhaKishorM/laya.git", rev = "ea0e4d3c9a319372534542f9f66cae4b3a1a23c9", default-features = false, features = ["load-dynamic"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-27"] }
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+tempfile = "3.27"

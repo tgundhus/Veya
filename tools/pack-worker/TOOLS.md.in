@@ -1,0 +1,49 @@
+## Local tools
+
+Run these examples in PowerShell from the extracted folder. Keep all
+executables next to their runtime libraries. The samples are synthetic
+and only exercise the data formats. See the [additional notices](Notices/Tools.txt).
+
+### Serve decisions on this computer
+
+Use the path to your existing Veya ONNX model directory.
+
+```powershell
+$worker = (Resolve-Path .\runtime\veya-worker.exe).Path
+$library = (Resolve-Path .\runtime\onnxruntime.dll).Path
+$model = (Resolve-Path D:\models\english).Path
+.\runtime\veya-serve.exe --worker $worker --runtime $library --model $model --threads 4 --port 8000
+```
+
+Send `GET /health` or `POST /predict` to `http://127.0.0.1:8000`. Set
+`VEYA_API_KEY` before startup to require a bearer token. Press Ctrl+C
+to stop the server. For an MCP host, configure `veya-mcp.exe` as a
+standard I/O server using the same absolute paths for `--worker`,
+`--runtime` and `--model`. Omit `--port`.
+
+### Export and fine-tune
+
+Start with a Veya sequential ModernBERT checkpoint containing
+`model.safetensors`, its encoder configuration, tokenizer and agent
+configuration. Choose fresh output directories with enough space for
+the exported weights. The trainer updates the final scorer while the
+encoder stays frozen.
+
+```powershell
+$library = (Resolve-Path .\runtime\onnxruntime.dll).Path
+.\runtime\veya-model.exe export --checkpoint D:\models\source --training --output .\export
+.\runtime\veya-train.exe --model .\export --runtime $library --data .\examples\train\train.jsonl --validation .\examples\train\heldout.jsonl --output .\tuned --epochs 3
+```
+
+Point the worker at the absolute path of the tuned folder. Keep
+`scorer.bin` and all external weight files alongside the model.
+
+### Fit calibration temperatures
+
+This example writes a separate configuration and evaluates it on
+held-out rows. Use distinct fitting and evaluation records with the
+same model's raw logits and labeled targets for a real calibration.
+
+```powershell
+.\runtime\veya-calibrate.exe --config .\examples\calibrate\config.json --input .\examples\calibrate\fit.jsonl --eval .\examples\calibrate\heldout.jsonl --output .\sample-config.json
+```

@@ -1,0 +1,210 @@
+#![forbid(unsafe_code)]
+//! Convert a local sequential Veya checkpoint into a portable ONNX package.
+mod encoder;
+mod head;
+mod onnx;
+#[cfg(test)]
+mod tests;
+mod weights;
+
+use serde_json::Value;
+use std::env;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use weights::Weights;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const USAGE: &str =
+    "veya-model export --checkpoint DIRECTORY --output NEW_DIRECTORY [--training] [--int8]
+
+The input must be a local sequential ModernBERT checkpoint. Default weights
+are FP32. Use --training to keep a separate trainable scorer and emit a
+feature graph. Use --int8 for per-tensor dynamic CPU quantization.";
+
+struct Options {
+    checkpoint: PathBuf,
+    output: PathBuf,
+    training: bool,
+    int8: bool,
+}
+
+impl Options {
+    fn parse() -> Result<Option<Self>> {
+        let mut args = env::args_os().skip(1);
+        match args.next().as_deref().and_then(|s| s.to_str()) {
+            Some("export") => (),
+            Some("-h" | "--help") => return Ok(None),
+            _ => return Err(USAGE.into()),
+        }
+        let (mut checkpoint, mut output) = (None, None);
+        let (mut training, mut int8) = (false, false);
+        while let Some(arg) = args.next() {
+            let mut path = || -> Result<PathBuf> {
+                let p = args.next().ok_or(USAGE)?;
+                if p.is_empty() || p.to_string_lossy().starts_with("--") {
+                    return Err(USAGE.into());
+                }
+                Ok(p.into())
+            };
+            match arg.to_str() {
+                Some("--checkpoint") if checkpoint.is_none() => checkpoint = Some(path()?),
+                Some("--output") if output.is_none() => output = Some(path()?),
+                Some("--training") if !training => training = true,
+                Some("--int8") if !int8 => int8 = true,
+                _ => return Err(USAGE.into()),
+            }
+        }
+        Ok(Some(Self {
+            checkpoint: checkpoint.ok_or(USAGE)?,
+            output: output.ok_or(USAGE)?,
+            training,
+            int8,
+        }))
+    }
+}
+
+fn config(path: &Path) -> Result<Value> {
+    let mut data = Vec::new();
+    const LIMIT: u64 = 1024 * 1024;
+    fs::File::open(path)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut data)?;
+    if data.len() > LIMIT as usize {
+        return Err("checkpoint configuration exceeds 1 MiB".into());
+    }
+    let cfg: Value = serde_json::from_slice(&data)?;
+    if !cfg.is_object() {
+        return Err("expected checkpoint configuration object".into());
+    }
+    Ok(cfg)
+}
+
+fn validate(model: &Weights, encoder: &Value, cfg: &Value) -> Result<u64> {
+    if cfg
+        .get("option_layout")
+        .is_some_and(|layout| layout != "sequential")
+    {
+        return Err("only sequential checkpoint layouts are supported".into());
+    }
+    let number = |key: &str, limit: usize| -> Result<usize> {
+        encoder[key]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| (1..=limit).contains(n))
+            .ok_or_else(|| format!("invalid encoder setting {key}").into())
+    };
+    let h = number("hidden_size", 65536)?;
+    let layers = number("num_hidden_layers", 1024)?;
+    let intermediate = number("intermediate_size", 1 << 20)?;
+    let check = |key: &str, shape: &[usize]| -> Result<()> {
+        if model.shape(key)? != shape {
+            return Err(format!("unexpected dimensions for {key}").into());
+        }
+        Ok(())
+    };
+    check(
+        "encoder.embeddings.tok_embeddings.weight",
+        &[number("vocab_size", 1 << 24)?, h],
+    )?;
+    check("encoder.embeddings.norm.weight", &[h])?;
+    check("encoder.final_norm.weight", &[h])?;
+    for i in 0..layers {
+        let p = format!("encoder.layers.{i}");
+        check(&format!("{p}.attn.Wqkv.weight"), &[3 * h, h])?;
+        check(&format!("{p}.attn.Wo.weight"), &[h, h])?;
+        check(&format!("{p}.mlp.Wi.weight"), &[2 * intermediate, h])?;
+        check(&format!("{p}.mlp.Wo.weight"), &[h, intermediate])?;
+        check(&format!("{p}.mlp_norm.weight"), &[h])?;
+        if i > 0 {
+            check(&format!("{p}.attn_norm.weight"), &[h])?;
+        }
+    }
+    let head_layers = cfg["head_layers"].as_u64().unwrap_or(2);
+    if head_layers > 128 {
+        return Err("invalid number of decision layers".into());
+    }
+    for i in 0..head_layers {
+        let p = format!("head.layers.{i}");
+        check(&format!("{p}.self_attn.in_proj_weight"), &[3 * h, h])?;
+        check(&format!("{p}.self_attn.out_proj.weight"), &[h, h])?;
+        check(&format!("{p}.linear1.weight"), &[4 * h, h])?;
+        check(&format!("{p}.linear2.weight"), &[h, 4 * h])?;
+    }
+    check("type_emb.weight", &[3, h])?;
+    check("scorer.1.weight", &[h, h])?;
+    check("act_head.0.weight", &[256, h + 4])?;
+    check("act_head.2.weight", &[2, 256])?;
+    if model.has("temperature") {
+        check("temperature", &[3])?;
+    }
+    Ok(h as u64)
+}
+
+fn export(options: &Options) -> Result<()> {
+    let root = &options.checkpoint;
+    let dest = std::path::absolute(&options.output)?;
+    if dest.try_exists()? {
+        return Err("choose an unused output directory".into());
+    }
+    let encoder = config(&root.join("encoder/config.json"))?;
+    let cfg = config(&root.join("rl_agent_config.json"))?;
+    let parent = dest.parent().ok_or("invalid output directory")?;
+    fs::create_dir_all(parent)?;
+    let stage = tempfile::Builder::new()
+        .prefix(".veya-export-")
+        .tempdir_in(parent)?;
+    let out = stage.path();
+    let model = Weights::open(&root.join("model.safetensors"), out, options.training)?;
+    let hidden = validate(&model, &encoder, &cfg)?;
+    fs::create_dir(out.join("tokenizer"))?;
+    let tokenizer = "tokenizer/tokenizer.json";
+    let mut raw = Vec::new();
+    const MAX_TOKENIZER: u64 = 128 << 20;
+    fs::File::open(root.join(tokenizer))?
+        .take(MAX_TOKENIZER + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() > MAX_TOKENIZER as usize {
+        return Err("tokenizer exceeds 128 MiB".into());
+    }
+    serde_json::from_slice::<serde_json::Value>(&raw)?
+        .get("model")
+        .filter(|m| m.is_object())
+        .ok_or("tokenizer is missing the model")?;
+    fs::write(out.join(tokenizer), raw)?;
+    serde_json::to_writer_pretty(
+        fs::File::create_new(out.join("rl_agent_config.json"))?,
+        &cfg,
+    )?;
+    let mut graph = onnx::Graph::new(model, options.int8);
+    let h = encoder::build(&mut graph, &encoder)?;
+    let (logits, actions) = head::build(&mut graph, &encoder, &cfg, &h)?;
+    graph.save(out, hidden, options.training, &logits, &actions)?;
+    if dest.try_exists()? {
+        return Err("output already exists".into());
+    }
+    fs::rename(out, &dest)?;
+    // The temporary name no longer belongs to this process after publication.
+    let _ = stage.keep();
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match Options::parse().and_then(|options| {
+        if let Some(opts) = options {
+            export(&opts)?;
+            println!("Exported {}", opts.output.display());
+        } else {
+            println!("{USAGE}");
+        }
+        Ok(())
+    }) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("veya-model: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -1,0 +1,35 @@
+# Export a Veya checkpoint locally
+
+Use a trusted sequential ModernBERT or mmBERT checkpoint directory. It must contain
+`model.safetensors`, `encoder/config.json`, `rl_agent_config.json` and
+`tokenizer/tokenizer.json`. Use Rust 1.92 or later. Run the following from the
+repository root with the locked dependencies cached.
+
+```sh
+cargo run --manifest-path tools/model/Cargo.toml --release --locked --offline -- export --checkpoint models/local --output models/export
+```
+
+Choose an unused output directory. The exporter streams tensors from the local
+checkpoint and writes `model.onnx`, `model.onnx.data`, the decision configuration
+and the tokenizer. Keep those files together. The [local worker](../../LOCAL_SETUP.md)
+opens the exported directory. The graph uses ONNX opset 20, five inputs and two
+outputs. Batch size, sequence length and number of markers remain dynamic.
+
+| Flag | Effect |
+|---|---|
+| Default | Expand F16, BF16 or F32 checkpoint weights to FP32. Allow roughly 1.7 GB of free disk space for ModernBERT-large. |
+| `--int8` | Apply one symmetric INT8 weight scale per linear matrix and dynamically quantize its input. Embeddings and normalization remain FP32. Check decision agreement on representative data before deployment. |
+| `--training` | Export `model.train.onnx` with a third output, `scorer_features`. Both graphs share `model.onnx.data` and a separate FP32 `scorer.bin`. The latter must accompany both graphs. `training.json` records the byte ranges of the final scorer tensors. |
+
+The flags can be combined. With `--training` and `--int8`, the final linear
+scorer remains FP32. The training graph emits one hidden vector per marker,
+including any masked markers. Exclude masked markers from the loss.
+
+The exporter rejects other encoder families, parallel option layouts, unexpected
+weights and unsupported data types. It never downloads models or runs code from
+a checkpoint. Runtime-dependent tests use the absolute `ORT_DYLIB_PATH` of a
+local ONNX Runtime CPU library supporting API 27.
+
+```sh
+cargo test --manifest-path tools/model/Cargo.toml --release --locked --offline -- --include-ignored --test-threads=1
+```
