@@ -137,18 +137,33 @@ pub struct Temperatures {
     by_bucket: BTreeMap<String, f64>,
 }
 
+// Match the exporter and trainer, including numeric strings in older checkpoints.
+// Preserve unfitted settings and apply the runtime bounds only when scoring.
+fn temperature(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
+        .filter(|t| t.is_finite() && *t > 0.0)
+}
+
 impl Temperatures {
     pub fn from_config(config: &Value) -> Option<Self> {
         let map = config.as_object()?;
         let mut by_type = [1.0; 3];
         if let Some(types) = map.get("temperature") {
-            let values: [f64; 3] = serde_json::from_value(types.clone()).ok()?;
-            by_type = values.map(|n| n.clamp(MIN_T, MAX_T));
+            let [choice, score, noul] = types.as_array()?.as_slice() else {
+                return None;
+            };
+            by_type = [
+                temperature(choice)?,
+                temperature(score)?,
+                temperature(noul)?,
+            ];
         }
         let mut by_bucket = BTreeMap::new();
         if let Some(buckets) = map.get("temperature_by_options") {
             for (key, value) in buckets.as_object()? {
-                by_bucket.insert(key.clone(), value.as_f64()?.clamp(MIN_T, MAX_T));
+                by_bucket.insert(key.clone(), temperature(value)?);
             }
         }
         Some(Self { by_type, by_bucket })
@@ -193,7 +208,8 @@ impl Temperatures {
             let t = self
                 .by_bucket
                 .get(&row.bucket)
-                .unwrap_or(&self.by_type[row.kind]);
+                .unwrap_or(&self.by_type[row.kind])
+                .clamp(MIN_T, MAX_T);
             let (sum, _) = row.moments(1.0 / t);
             let confidence = 1.0 / sum;
             let correct = if row.correct { 1.0 } else { 0.0 };
