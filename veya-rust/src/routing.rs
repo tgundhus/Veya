@@ -316,14 +316,15 @@ impl Evidence {
 // Common imperatives and pronouns can look like English words or names
 // on their own. Look for a compatible pair at the start of the utterance.
 fn nordic_prefix(text: &str) -> bool {
-    let mut words = text.split_whitespace();
+    let mut words = text.split_whitespace().peekable();
+    words.next_if(|word| word.trim_end_matches(',').eq_ignore_ascii_case("vennligst"));
     let (Some(verb), Some(next)) = (words.next(), words.next()) else {
         return false;
     };
     let next = next.trim_end_matches(['.', '?', '!']);
     // Use the whole verb-particle pair. "Meg" alone may be an English
     // name, and "opp" or "av" may be abbreviations in unrelated text.
-    if verb.eq_ignore_ascii_case("les") && matches!(next, "opp" | "bare" | "kun") {
+    if verb.eq_ignore_ascii_case("les") && one_of(next, &["opp", "bare", "kun"]) {
         return words.next().is_some();
     }
     if verb.eq_ignore_ascii_case("flytt") {
@@ -385,7 +386,7 @@ fn nordic_prefix(text: &str) -> bool {
         return one_of(next, &["app", "versjon", "fil", "mappe", "side"]);
     }
     if verb.eq_ignore_ascii_case("zoom") {
-        return matches!(next, "inn" | "ut");
+        return one_of(next, &["inn", "ut"]);
     }
     let pronouns = ["vi", "du", "dere", "han", "hun", "jeg"];
     let verbs = ["kan", "vil", "har", "er", "skal", "kommer", "skulle"];
@@ -398,17 +399,22 @@ fn nordic_prefix(text: &str) -> bool {
     let lookup = one_of(verb, &["les", "hent", "vis", "finn", "se"]);
     // A bare "Finn Kari" can also be a person's name. Look for a location
     // ("Finn Kari i chatten") or an article and a noun ("Finn en kontakt").
-    if lookup && next == "de" {
+    if lookup && next.eq_ignore_ascii_case("de") {
         return words
             .next()
             .is_some_and(|w| one_of(w, &["siste", "nye", "neste", "forrige", "nyeste"]));
     }
-    if matches!(next, "den" | "en" | "et" | "nytt") {
+    if matches!(
+        next,
+        "den" | "en" | "et" | "nytt" | "DEN" | "EN" | "ET" | "NYTT"
+    ) {
         return (lookup || one_of(verb, &["opprett", "lag", "start"])) && words.next().is_some();
     }
     if verb.eq_ignore_ascii_case("finn")
         && next.starts_with(char::is_uppercase)
-        && words.next() == Some("i")
+        && words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("i"))
         && words.next().is_some()
     {
         return true;
@@ -610,6 +616,35 @@ mod tests {
             "Show me what Élodie sent yesterday.",
         ] {
             assert!(!use_multilingual(text, "auto"), "{text}");
+        }
+    }
+
+    #[test]
+    fn norwegian_shortcuts_survive_uppercase_and_a_polite_lead_in() {
+        for command in [
+            "ZOOM INN",
+            "ZOOM UT",
+            "LES OPP TEKSTEN",
+            "LES BARE OVERSKRIFTEN",
+            "FINN EN KONTAKT",
+            "FINN KARI I CHATTEN",
+            "OPPRETT EN AVTALE",
+            "LES DE SISTE MAILENE",
+            "Vennligst zoom inn",
+            "Vennligst, les opp teksten",
+        ] {
+            assert!(use_multilingual(command, "auto"), "{command}");
+            assert!(!use_multilingual(command, "en-US"), "{command}");
+        }
+        for command in [
+            "Finn Den",
+            "FINN DEN",
+            "Les de Vries",
+            "Open Zoom Inn",
+            "What does zoom inn mean?",
+            "What does vennligst mean?",
+        ] {
+            assert!(!use_multilingual(command, "auto"), "{command}");
         }
     }
 
