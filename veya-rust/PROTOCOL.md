@@ -77,7 +77,11 @@ request. The operation never reads or writes the selection cache. Passing
 ## Predict
 
 Use `predict` when the caller needs the scores behind each answer. Send an
-ordered array of 1–32 questions with unique string IDs and string instructions.
+ordered array of 1–32 question objects with unique string IDs and string
+instructions. Each object must name its fields, including `type`, `id` and
+`instructions`. A positional array in place of a question returns
+`invalid_request` in all three prediction operations. Choice option pairs
+remain ordered arrays of label and description.
 Question IDs and choice labels must be nonblank, control-free and at most
 512 UTF-8 bytes each. Omit unused options. The three prediction operations
 reject unknown fields and never read or write cached selections.

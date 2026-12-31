@@ -121,6 +121,11 @@ fn check_predictions(exchange: &mut impl FnMut(&Value) -> Value) {
             json!({"id":13,"op":"predict","questions":questions,"state":state,"cache":true}),
             "invalid_request",
         ),
+        (
+            json!({"id":13,"op":"predict","state":state,
+                "questions":[["score","priority","Priority?",["low","high"]]]}),
+            "invalid_request",
+        ),
     ] {
         assert_eq!(exchange(&request), json!({"id":13,"error":code}));
     }
