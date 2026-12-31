@@ -77,6 +77,35 @@ fn english_command(text: &str) -> bool {
     {
         return recipient(words);
     }
+    if one_of(verb, &["book", "schedule", "arrange"]) {
+        // Only the final name may be non-ASCII. No trailing agenda or
+        // message text is consumed as part of an attendee.
+        let mut event = false;
+        while let Some(word) = words.next() {
+            if word.eq_ignore_ascii_case("with") {
+                return event && recipient(words);
+            }
+            if !word.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-') {
+                return false;
+            }
+            event |= one_of(word, &["call", "meeting", "appointment"]);
+        }
+        return false;
+    }
+    if one_of(verb, &["show", "tell"])
+        && words.next_if(|w| w.eq_ignore_ascii_case("me")).is_some()
+        && words.next_if(|w| w.eq_ignore_ascii_case("what")).is_some()
+    {
+        let Some(name) = words.next() else {
+            return false;
+        };
+        return name.starts_with(char::is_uppercase)
+            && name.chars().all(char::is_alphabetic)
+            && words
+                .next()
+                .is_some_and(|w| one_of(w, &["sent", "said", "wrote", "shared"]))
+            && words.all(|w| one_of(w, &["me", "today", "yesterday", "last", "week"]));
+    }
     if one_of(verb, &["find", "read", "show", "search"]) {
         let _ = words.next_if(|w| one_of(w, &["my", "the"]));
         return words
@@ -142,6 +171,7 @@ struct Evidence {
     distinctive: bool,
     shared_noun: bool,
     previous_i: bool,
+    before_at: bool,
     contextual_i: bool,
     today: bool,
     overlap: bool,
@@ -161,6 +191,15 @@ impl Evidence {
         // earlier Nordic evidence and a word after “i” before discounting it.
         self.contextual_i |= self.previous_i && self.words >= 4 && self.hits > 0;
         self.previous_i = word == "i";
+        // "at" is also a Norwegian conjunction after a reporting verb.
+        // Preserve the English cue in unrelated phrases such as "meet at".
+        let conjunction = self.before_at && word == "at";
+        self.before_at = matches!(word, "si" | "sier" | "svar" | "fortell" | "husk" | "tror");
+        if conjunction {
+            self.strong_nordic = true;
+            self.hits += 1;
+            return true;
+        }
         // In Scandinavian sentences "to" means two, and "for" and "i" are common prepositions.
         self.strong_nordic |= matches!(
             word,
@@ -232,6 +271,23 @@ fn nordic_prefix(text: &str) -> bool {
         return false;
     };
     let next = next.trim_end_matches(['.', '?', '!']);
+    // Use the whole verb-particle pair. "Meg" alone may be an English
+    // name, and "opp" or "av" may be abbreviations in unrelated text.
+    if verb.eq_ignore_ascii_case("les") && matches!(next, "opp" | "bare" | "kun") {
+        return words.next().is_some();
+    }
+    if verb.eq_ignore_ascii_case("flytt") {
+        return one_of(next, &["det", "den", "denne", "dette", "disse"]) && words.next().is_some();
+    }
+    if verb.eq_ignore_ascii_case("skru") {
+        return one_of(next, &["opp", "ned", "av", "på"]);
+    }
+    if verb.eq_ignore_ascii_case("vis") && matches!(next, "meg" | "oss" | "MEG" | "OSS") {
+        return words.next().is_some();
+    }
+    if verb.eq_ignore_ascii_case("svar") && one_of(next, &["alle", "på", "meg"]) {
+        return true;
+    }
     if one_of(verb, &["send", "svar", "ring"]) {
         // Keep "Send Til a message" and "Ring Meg" in English.
         return (next == "til" || next == "TIL") && words.next().is_some();
@@ -255,6 +311,8 @@ fn nordic_prefix(text: &str) -> bool {
                 "opptakene",
                 "avspilling",
                 "avspillingen",
+                "opplesning",
+                "opplesningen",
             ],
         )
     {
@@ -475,6 +533,37 @@ mod tests {
     }
 
     #[test]
+    fn norwegian_particles_do_not_override_names_or_an_english_question() {
+        for text in [
+            "Vis meg bildene fra hytteturen.",
+            "Vis oss resultatet",
+            "Svar alle og si at torsdag passer fint.",
+            "Svar at det passer fint.",
+            "Skru opp lysstyrken litt.",
+            "Skru ned volumet",
+            "skru av lyden",
+            "Les opp det siste svaret.",
+            "Les bare overskriften.",
+            "Flytt det en time frem.",
+            "Stopp opplesningen.",
+        ] {
+            assert!(use_multilingual(text, "auto"), "{text}");
+            assert!(!use_multilingual(text, "en-US"), "{text}");
+        }
+        for text in [
+            "What does skru av mean?",
+            "Show Meg the photos",
+            "Call Meg",
+            "Can you translate svar alle?",
+            "Open the AV panel",
+            "Schedule a half-hour call with Bjørn.",
+            "Show me what Élodie sent yesterday.",
+        ] {
+            assert!(!use_multilingual(text, "auto"), "{text}");
+        }
+    }
+
+    #[test]
     fn short_norwegian_requests_need_a_compatible_pair() {
         for state in [
             "Bytt til e-post",
@@ -545,6 +634,8 @@ mod tests {
         for state in [
             "Write to Bjørn: Åpne døren",
             "Call Bjørn og Åse",
+            "Schedule a call with Bjørn og Åse",
+            "Show me what Øyvind said: Hva mener du?",
             "Open my chat with Bjørn\nHjelp meg med dette",
             "Send a note to Øystein in Chat: Når kommer du?",
             "Reply to 李: 请帮我解决问题",
