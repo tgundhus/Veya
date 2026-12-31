@@ -77,6 +77,14 @@ fn english_command(text: &str) -> bool {
     {
         return recipient(words);
     }
+    if one_of(verb, &["find", "read", "show", "search"]) {
+        let _ = words.next_if(|w| one_of(w, &["my", "the"]));
+        return words
+            .next()
+            .is_some_and(|w| one_of(w, &["notes", "messages", "emails", "replies"]))
+            && words.next().is_some_and(|w| w.eq_ignore_ascii_case("from"))
+            && recipient(words);
+    }
     if one_of(verb, &["send", "write", "forward"]) {
         let _ = words.next_if(|w| one_of(w, &["a", "an", "the"]));
         return words
@@ -159,9 +167,10 @@ impl Evidence {
             "jeg" | "ikke" | "hvorfor" | "hvordan" | "hvem" | "dette" | "skriv" | "skrive"
         );
         match word {
-            "hva" | "noen" | "dere" | "gjør" | "gjøre" | "trenger" | "trengte" | "trengs"
-            | "hjelp" | "hjelper" | "hjelpe" | "takk" | "åpne" | "åpnet" | "åpner" | "igjen"
-            | "sjekk" | "sjekke" | "sjekker" | "skjønner" | "skjønne" | "fortell" | "fortelle"
+            "denne" | "disse" | "hvilket" | "hvilken" | "hvilke" | "lukk" | "hva" | "noen"
+            | "dere" | "gjør" | "gjøre" | "trenger" | "trengte" | "trengs" | "hjelp"
+            | "hjelper" | "hjelpe" | "takk" | "åpne" | "åpnet" | "åpner" | "igjen" | "sjekk"
+            | "sjekke" | "sjekker" | "skjønner" | "skjønne" | "fortell" | "fortelle"
             | "spørsmål" | "skriv" | "skrive" | "beskjed" | "meldinger" | "meldingen"
             | "innboks" | "innboksen" | "kalenderen" | "avtaler" | "avtalen" => {
                 self.distinctive = true
@@ -251,8 +260,15 @@ fn nordic_prefix(text: &str) -> bool {
     {
         return true;
     }
-    if verb.eq_ignore_ascii_case("bruk") && next.starts_with(char::is_uppercase) {
-        return true;
+    if verb.eq_ignore_ascii_case("bruk") {
+        // A spoken tool name may be a lowercase definite noun ("kartet")
+        // instead of a capitalized product name.
+        return next.starts_with(char::is_uppercase)
+            || (next.len() >= 5
+                && next.chars().all(char::is_alphabetic)
+                && ["en", "et", "ene"]
+                    .iter()
+                    .any(|ending| next.ends_with(ending)));
     }
     if verb.eq_ignore_ascii_case("bytt") {
         return one_of(next, &["til", "mellom"]) && words.next().is_some();
@@ -468,11 +484,17 @@ mod tests {
             "Ny fane",
             "Zoom inn",
             "Lukk vinduet",
+            "Lukk denne fanen",
+            "Hvilket program er i bruk?",
+            "Hva betyr denne feilen?",
             "Vis alle kontakter",
             "Start opptak",
             "Avbryt opptaket",
             "Stopp avspillingen",
             "Bruk Editor",
+            "Bruk kalkulatoren",
+            "bruk kartet.",
+            "Bruk innstillingene",
             "Les de siste meldingene",
             "Finn en kontakt",
             "Finn Kari i chatten",
@@ -491,6 +513,10 @@ mod tests {
             "Start recording",
             "Les de Vries",
             "What does bruk mean?",
+            "Bruk is a town",
+            "Show my messages from Sølvi in Outlook",
+            "Find emails from Ørjan",
+            "What does denne mean?",
             "Finn Christian",
             "Finn Den",
             "Call Finn in the morning",
