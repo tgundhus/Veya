@@ -259,7 +259,9 @@ fn row(model: &str, result: &Prediction, scan: bool) -> Value {
                     .iter()
                     .map(|(key, score)| (key.clone(), Value::from(*score)))
                     .collect();
-                json!({"type":"choice", "choice":choice.choice, "probabilities":probabilities})
+                let mut fields = json!({"type":"choice", "choice":choice.choice});
+                fields["probabilities"] = Value::Object(probabilities);
+                fields
             }
             Answer::Score(score) => json!({
                 "type":"score", "score":score.score, "probabilities":score.probabilities
@@ -280,7 +282,11 @@ fn row(model: &str, result: &Prediction, scan: bool) -> Value {
         }
         answers.insert(id.to_owned(), fields);
     }
-    json!({"model":model, "input_tokens":result.usage().input_tokens, "answers":answers})
+    // Move finished JSON subtrees into their envelopes. Passing them back
+    // through json! would serialize every label and probability again.
+    let mut row = json!({"model":model, "input_tokens":result.usage().input_tokens});
+    row["answers"] = Value::Object(answers);
+    row
 }
 
 pub(super) fn run(session: &Session, frame: Frame) -> Result<Value, &'static str> {
@@ -324,7 +330,7 @@ pub(super) fn run(session: &Session, frame: Frame) -> Result<Value, &'static str
                     rows[index] = row(model, &result, false);
                 }
             }
-            json!({"rows":rows})
+            Value::Object(Map::from_iter([("rows".into(), Value::Array(rows))]))
         }
         Job::Long(state, options) => {
             let (model, engine) = session.model(&state, &language);

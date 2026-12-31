@@ -65,6 +65,21 @@ fn check_predictions(exchange: &mut impl FnMut(&Value) -> Value) {
     assert_eq!(batch["id"], 10);
     assert_eq!(batch["rows"][0]["answers"]["team"]["choice"], "payment");
     assert_eq!(batch["rows"][1], single);
+    let labels = ["betale nå", "konto: \"åpne\""];
+    let repeated = exchange(&json!({
+        "id": 63, "op": "predict_batch", "states": [state, state],
+        "questions": [{"type":"choice", "id":"mål", "instructions":"Which?",
+            "options":[[labels[0],"billing"],[labels[1],"login"]]}]
+    }));
+    assert_eq!(repeated["id"], 63);
+    assert_eq!(repeated["rows"].as_array().unwrap().len(), 2);
+    for row in repeated["rows"].as_array().unwrap() {
+        let answer = &row["answers"]["mål"];
+        assert!(labels.contains(&answer["choice"].as_str().unwrap()));
+        for label in labels {
+            assert!(answer["probabilities"][label].is_number());
+        }
+    }
     let short = exchange(&json!({"id":11,"op":"predict_long","state":state,"questions":questions}));
     for (key, answer) in short["answers"].as_object().unwrap() {
         assert_eq!(answer.get("window"), Some(&Value::Null));
