@@ -65,20 +65,18 @@ pub fn shortlist_choice(
         .iter()
         .map(|&(label, description)| {
             let terms: HashSet<_> = words(label).chain(words(description)).collect();
-            let norm = (terms.len() as f64 * query.len() as f64).sqrt();
-            let similarity = if norm == 0.0 {
-                0.0
-            } else {
-                terms.intersection(&query).count() as f64 / norm
-            };
-            (label, similarity)
+            // Rank squared cosines before rounding the square root. The
+            // query length is common to every option and empty sets score 0.
+            let overlap = terms.intersection(&query).count() as f64;
+            (label, overlap * overlap / terms.len().max(1) as f64)
         })
         .collect();
     scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let query_len = query.len().max(1) as f64;
     let (labels, scores) = scores
         .into_iter()
         .take(k)
-        .map(|(label, score)| (label.to_owned(), score))
+        .map(|(label, score)| (label.to_owned(), (score / query_len).sqrt()))
         .unzip();
     Ok(Shortlist {
         labels,

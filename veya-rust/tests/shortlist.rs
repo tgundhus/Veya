@@ -21,6 +21,26 @@ fn lexical_ranking_keeps_order_for_ties_and_skips_small_catalogs() {
 }
 
 #[test]
+fn proportional_word_vectors_keep_caller_order_at_the_cutoff() {
+    let options = [
+        ("mail", "calendar chat home work notes events plans today"),
+        ("chat", ""),
+        ("files", ""),
+    ];
+    // 3 / sqrt(27) and 1 / sqrt(3) describe the same cosine.
+    let rank = |k| shortlist_choice("mail calendar", "chat", &options, k).unwrap();
+    assert_eq!(rank(1).labels, ["mail"]);
+    let tied = rank(2);
+    assert_eq!(tied.labels, ["mail", "chat"]);
+    let scores = tied.scores.unwrap();
+    assert_eq!(scores[0], scores[1]);
+    assert!((scores[0] - (1.0_f64 / 3.0).sqrt()).abs() < 1e-12);
+    let empty = shortlist_choice("", "", &options, 2).unwrap();
+    assert_eq!(empty.labels, ["mail", "chat"]);
+    assert_eq!(empty.scores.unwrap(), [0.0, 0.0]);
+}
+
+#[test]
 fn embedding_ranking_uses_signed_cosines_and_a_caller_owned_cache() {
     let cache = CachedEmbed::with_maxsize(
         |texts| {
