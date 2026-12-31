@@ -24,14 +24,51 @@ pub fn use_multilingual(state: &str, language: &str) -> bool {
             && analysis.non_latin_fraction == 0.0
             && english_command(sample));
     }
+    // Even an unaccented name or quoted word can look like a Norwegian
+    // imperative. Check the complete English command only on a Nordic hit.
     analysis.script == "latin"
         && (nordic(sample, false)
             || (sample.contains('\n') && sample.lines().any(|line| nordic(line, true))))
+        && (analysis.non_latin_fraction != 0.0 || !english_command(sample))
 }
 
 fn one_of(word: &str, candidates: &[&str]) -> bool {
     candidates.iter().any(|s| word.eq_ignore_ascii_case(s))
 }
+
+// "Call Si at noon" names a person. "Si at jeg kommer" is a Norwegian
+// reporting clause. Accept only a complete time at the end of the request.
+fn call_time<'a>(mut words: impl Iterator<Item = &'a str>) -> bool {
+    let Some(time) = words.next() else {
+        return false;
+    };
+    if one_of(time, &["noon", "midnight"]) {
+        return words.next().is_none();
+    }
+    let clock = time.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let period = if clock == time {
+        words.next()
+    } else {
+        Some(&time[clock.len()..])
+    };
+    if words.next().is_some() || period.is_some_and(|p| !one_of(p, &["am", "pm"])) {
+        return false;
+    }
+    let (hour, minutes) = clock.split_once(':').unwrap_or((clock, "00"));
+    let range = if period.is_some() { 1..=12 } else { 0..=23 };
+    (1..=2).contains(&hour.len())
+        && minutes.len() == 2
+        && hour
+            .bytes()
+            .chain(minutes.bytes())
+            .all(|b| b.is_ascii_digit())
+        && hour.parse::<u8>().is_ok_and(|n| range.contains(&n))
+        && minutes.parse::<u8>().is_ok_and(|n| n < 60)
+}
+
+const STRONG_NORDIC: &[&str] = &[
+    "jeg", "ikke", "hvorfor", "hvordan", "hvem", "dette", "skriv", "skrive",
+];
 
 // Names and a destination can account for all the diacritics in an otherwise
 // English request. Only consume a complete short name, never a message body.
@@ -50,7 +87,17 @@ fn recipient<'a>(mut words: impl Iterator<Item = &'a str>) -> bool {
         if one_of(word, &["in", "on", "via"]) {
             return words.next().is_some_and(name) && words.next().is_none();
         }
-        if count == 3 || !word.starts_with(char::is_uppercase) || !name(word) {
+        if word.eq_ignore_ascii_case("at") {
+            return call_time(words);
+        }
+        // Title case and all-caps transcripts can capitalize a conjunction
+        // or the first words of a message. Keep those available to detection.
+        if count == 3
+            || one_of(word, STRONG_NORDIC)
+            || one_of(word, &["og", "eller", "samt", "ikkje", "aldri"])
+            || !word.starts_with(char::is_uppercase)
+            || !name(word)
+        {
             return false;
         }
         count += 1;
@@ -71,6 +118,12 @@ fn english_command(text: &str) -> bool {
     let Some(verb) = words.next() else {
         return false;
     };
+    if one_of(verb, &["translate", "define"]) {
+        return words.next().is_some_and(|term| {
+            let term = term.trim_matches(['"', '\'', '“', '”', '‘', '’', '«', '»']);
+            !term.is_empty() && term.chars().all(char::is_alphabetic)
+        }) && words.next().is_none();
+    }
     if one_of(verb, &["call", "contact"])
         || (one_of(verb, &["write", "reply"])
             && words.next_if(|w| w.eq_ignore_ascii_case("to")).is_some())
@@ -201,10 +254,7 @@ impl Evidence {
             return true;
         }
         // In Scandinavian sentences "to" means two, and "for" and "i" are common prepositions.
-        self.strong_nordic |= matches!(
-            word,
-            "jeg" | "ikke" | "hvorfor" | "hvordan" | "hvem" | "dette" | "skriv" | "skrive"
-        );
+        self.strong_nordic |= STRONG_NORDIC.contains(&word);
         match word {
             "denne" | "disse" | "hvilket" | "hvilken" | "hvilke" | "lukk" | "hva" | "noen"
             | "dere" | "gjør" | "gjøre" | "trenger" | "trengte" | "trengs" | "hjelp"
@@ -612,6 +662,62 @@ mod tests {
             "Bytt",
         ] {
             assert!(!use_multilingual(state, "auto"), "{state}");
+        }
+    }
+
+    #[test]
+    fn names_times_and_quoted_words_do_not_override_a_complete_english_command() {
+        for text in [
+            "Call John Denne",
+            "Call Si at noon",
+            "Call Si at 3 pm",
+            "Call Si at 10:15AM",
+            "Please contact Si at 12:30.",
+            "Translate “denne”",
+            "Define “lukk”",
+            "Translate 'hvilken'",
+        ] {
+            assert!(!use_multilingual(text, "auto"), "{text}");
+            assert!(use_multilingual(text, "nb-NO"), "{text}");
+        }
+        for text in [
+            "Si at jeg kommer",
+            "Lukk vinduet",
+            "Hva betyr denne feilen?",
+            "Call John Denne\nKan du hjelpe meg med dette?",
+        ] {
+            assert!(use_multilingual(text, "auto"), "{text}");
+        }
+    }
+
+    #[test]
+    fn upper_case_message_bodies_remain_available_for_language_detection() {
+        for text in [
+            "REPLY TO ANNA JEG KOMMER",
+            "REPLY TO ANNA HVEM KOMMER?",
+            "WRITE TO ANNA IKKE SEND",
+            "Reply to Anna Jeg Kommer",
+        ] {
+            assert!(use_multilingual(text, "auto"), "{text}");
+            assert!(!use_multilingual(text, "en"), "{text}");
+        }
+        for text in ["REPLY TO ANNA MARIE DENNE", "Write to Anna Marie Andersen"] {
+            assert!(!use_multilingual(text, "auto"), "{text}");
+        }
+    }
+
+    #[test]
+    fn capitalized_norwegian_conjunctions_cannot_join_a_single_english_recipient() {
+        for text in [
+            "CALL BJØRN OG ÅSE",
+            "Schedule a call with Bjørn Og Åse",
+            "Call Bjørn og Åse",
+        ] {
+            assert!(use_multilingual(text, "auto"), "{text}");
+            assert!(!use_multilingual(text, "en-US"), "{text}");
+        }
+        for text in ["CALL BJØRN ÅS", "Schedule a call with Bjørn Ås"] {
+            assert!(!use_multilingual(text, "auto"), "{text}");
         }
     }
 
