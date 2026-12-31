@@ -3,12 +3,118 @@ use std::sync::Mutex;
 use std::thread;
 
 #[test]
+fn decode_keeps_catalog_order_defaults_and_id_independent_cache_keys() {
+    let payload = br#" {"id":7,"state":"Find a document","options":[["z","last"],["a","first"]],"instructions":"Which?","cache":true,"op":"select"} "#;
+    let Ok((7, Frame::Select(first))) = decode(payload) else {
+        panic!("selection with trailing op should decode");
+    };
+    assert_eq!(first.options[0].0, "z");
+    assert_eq!(first.options[1].0, "a");
+    assert!(first.verify_order && first.canonical_order && first.cache);
+    assert_eq!(first.min_confidence, 0.75);
+    assert_eq!(first.input_limit, "none");
+    let mut value: Value = serde_json::from_slice(payload).unwrap();
+    value["id"] = json!(MAX_ID);
+    value["language"] = json!("auto");
+    let Ok((MAX_ID, Frame::Select(second))) = decode(&serde_json::to_vec(&value).unwrap()) else {
+        panic!("selection with leading op should decode");
+    };
+    assert_eq!(json!(first), json!(second));
+    assert_eq!(decode(br#"{"op":"clear","id":3}"#).unwrap().0, 3);
+}
+
+#[test]
+fn malformed_frames_recover_only_a_valid_correlation_id() {
+    for (frame, id) in [
+        (r#"{"op":"clear","op":"clear","id":1}"#, 1),
+        (r#"{"op":"clear","id":1,"id":1}"#, 1),
+        (r#"{"op":"clear","id":2,"extra":null}"#, 2),
+        (r#"{"op":"clear","id":2} trailing"#, 0),
+        (r#"{"op":"clear","id":2"#, 0),
+        (r#"["clear",{"id":1}]"#, 0),
+        (r#"{"id":3,"op":"predict","op":"clear"}"#, 3),
+        (r#"{"id":3,"op":"Clear"}"#, 3),
+        (r#"{"id":3,"op":null}"#, 3),
+        (r#"{"id":3,"op":2}"#, 3),
+        (r#"{"id":0,"op":"clear"}"#, 0),
+        (r#"{"id":9007199254740992,"op":"clear"}"#, 0),
+        (r#"{"id":1.0,"op":"clear"}"#, 0),
+        (r#"{"id":"1","op":"clear"}"#, 0),
+        (r#"{"op":"clear"}"#, 0),
+        (
+            r#"{"id":5,"op":"select","state":"x","options":[],"instructions":"","cache":null}"#,
+            5,
+        ),
+        (
+            r#"{"id":5,"op":"select","state":"x","options":[],"instructions":"","state":"y"}"#,
+            5,
+        ),
+        (
+            r#"{"id":5,"op":"select","state":"x","options":[],"instructions":"","extra":1}"#,
+            5,
+        ),
+        (
+            r#"{"id":6,"op":"decide","state":"x","schema":{},"schema":{}}"#,
+            6,
+        ),
+    ] {
+        assert_eq!(decode(frame.as_bytes()).err(), Some(id), "{frame}");
+    }
+}
+
+#[test]
+#[ignore = "release-mode worker decoder microbenchmark, no model or pipe"]
+fn selection_decode_timings() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    for count in [8, 90] {
+        let options: Vec<_> = (0..count)
+            .map(|i| {
+                (
+                    format!("option_{i}"),
+                    format!("Focus Search products {i} field"),
+                )
+            })
+            .collect();
+        let frames: Vec<_> = (1..=100)
+            .map(|id| {
+                serde_json::to_vec(&json!({
+                    "op":"select", "id":id, "state":"Focus the Search field",
+                    "instructions":"Which visible control matches the requested action?",
+                    "options":options, "cache":true, "min_margin":0.0, "min_confidence":0.85,
+                    "language":"auto", "input_limit":"none", "verify_order":true,
+                    "canonical_order":true, "fallback_description":"none of these"
+                }))
+                .unwrap()
+            })
+            .collect();
+        let mut samples = [0; 51];
+        for sample in &mut samples {
+            let start = Instant::now();
+            for line in &frames {
+                black_box(decode(black_box(line)).unwrap());
+            }
+            *sample = start.elapsed().as_nanos() / frames.len() as u128;
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "selection decode options={count} median={}ns p95={}ns",
+            samples[25], samples[48]
+        );
+    }
+}
+
+#[test]
 fn decide_accepts_an_omitted_threshold_but_rejects_null() {
     let mut frame = json!({
         "id": 1, "op": "decide", "state": "I need help",
         "schema": {"properties": {"urgent": {"type": "boolean"}}}
     });
-    let parse = |value: &Value| serde_json::from_value::<TypedRequest>(value.clone());
+    let parse = |value: &Value| match decode(&serde_json::to_vec(value).unwrap()) {
+        Ok((_, Frame::Decide(request))) => Ok(request),
+        _ => Err(()),
+    };
     assert_eq!(parse(&frame).unwrap().min_confidence, None);
     for threshold in [0.0, 1.0] {
         frame["min_confidence"] = json!(threshold);

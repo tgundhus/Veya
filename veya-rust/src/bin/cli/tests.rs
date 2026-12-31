@@ -81,7 +81,7 @@ fn accepts_windows_files_and_preserves_private_data() {
     );
     let duplicate = br#"{"state":"x","state":"y","instructions":"","options":[["a","b"]]}"#;
     let prepared = request(duplicate.as_slice(), "select").unwrap();
-    assert!(serde_json::from_slice::<super::super::Request>(&prepared).is_err());
+    assert!(super::super::decode(&prepared).is_err());
 }
 
 #[test]

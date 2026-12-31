@@ -1,4 +1,10 @@
 use super::*;
+use crate::{MAX_ID, decode};
+
+fn prepare(line: &[u8]) -> Result<Plan, &'static str> {
+    let (_, frame) = decode(line).map_err(|_| INVALID)?;
+    super::prepare(frame)
+}
 
 fn field(id: &str) -> Value {
     json!({"type":"noul","id":id,"instructions":"Urgent?"})

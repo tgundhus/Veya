@@ -1,7 +1,7 @@
 //! Bounded typed inference. Keep option and question order on the wire, and
 //! associate batch output with the original index even when two models run.
 
-use super::{MAX_ID, Session, automatic, error_code, valid_language};
+use super::{Frame, Session, error_code, valid_language};
 use laya::{CallHooks, HookError};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
@@ -30,7 +30,7 @@ pub(super) fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NoulLabels {
+pub(super) struct NoulLabels {
     #[serde(rename = "false")]
     negative: String,
     #[serde(rename = "true")]
@@ -57,7 +57,7 @@ fn named_labels<'de, D: Deserializer<'de>>(input: D) -> Result<Option<NoulLabels
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum Field {
+pub(super) enum Field {
     Choice {
         id: String,
         instructions: String,
@@ -144,48 +144,6 @@ fn questions(fields: Vec<Field>) -> Result<QuestionSet, &'static str> {
     Ok(questions)
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-enum Request {
-    Predict {
-        id: u64,
-        state: String,
-        questions: Vec<Field>,
-        #[serde(default = "automatic")]
-        language: String,
-        #[serde(default, deserialize_with = "present")]
-        min_confidence: Option<f64>,
-    },
-    PredictBatch {
-        id: u64,
-        states: Vec<String>,
-        questions: Vec<Field>,
-        #[serde(default = "automatic")]
-        language: String,
-        #[serde(default, deserialize_with = "present")]
-        min_confidence: Option<f64>,
-        #[serde(default = "one")]
-        batch_size: usize,
-    },
-    PredictLong {
-        id: u64,
-        state: String,
-        questions: Vec<Field>,
-        #[serde(default = "automatic")]
-        language: String,
-        #[serde(default = "one")]
-        batch_size: usize,
-        #[serde(default, deserialize_with = "present")]
-        window: Option<usize>,
-        #[serde(default, deserialize_with = "present")]
-        stride: Option<usize>,
-    },
-}
-
-fn one() -> usize {
-    1
-}
-
 enum Job {
     Single(String, PredictOptions),
     Batch(Vec<String>, BatchOptions),
@@ -199,9 +157,9 @@ struct Plan {
     job: Job,
 }
 
-fn prepare(line: &[u8]) -> Result<Plan, &'static str> {
-    let (id, language, fields, job) = match serde_json::from_slice(line).map_err(|_| INVALID)? {
-        Request::Predict {
+fn prepare(frame: Frame) -> Result<Plan, &'static str> {
+    let (id, language, fields, job) = match frame {
+        Frame::Predict {
             id,
             language,
             state,
@@ -215,7 +173,7 @@ fn prepare(line: &[u8]) -> Result<Plan, &'static str> {
             }
             (id, language, questions, Job::Single(state, options))
         }
-        Request::PredictBatch {
+        Frame::PredictBatch {
             id,
             language,
             states,
@@ -236,7 +194,7 @@ fn prepare(line: &[u8]) -> Result<Plan, &'static str> {
             }
             (id, language, questions, Job::Batch(states, options))
         }
-        Request::PredictLong {
+        Frame::PredictLong {
             id,
             language,
             state,
@@ -270,8 +228,9 @@ fn prepare(line: &[u8]) -> Result<Plan, &'static str> {
             }
             (id, language, questions, Job::Long(state, options))
         }
+        Frame::Select(_) | Frame::Decide(_) | Frame::Clear { .. } => return Err(INVALID),
     };
-    if !(1..=MAX_ID).contains(&id) || !valid_language(&language) {
+    if !valid_language(&language) {
         return Err(INVALID);
     }
     Ok(Plan {
@@ -316,13 +275,13 @@ fn row(model: &str, result: &Prediction, scan: bool) -> Value {
     json!({"model":model, "input_tokens":result.usage().input_tokens, "answers":answers})
 }
 
-pub(super) fn run(session: &Session, line: &[u8]) -> Result<Value, &'static str> {
+pub(super) fn run(session: &Session, frame: Frame) -> Result<Value, &'static str> {
     let Plan {
         id,
         language,
         questions,
         job,
-    } = prepare(line)?;
+    } = prepare(frame)?;
     let mut response = match job {
         Job::Single(state, options) => {
             let (model, engine) = session.model(&state, &language);

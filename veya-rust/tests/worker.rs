@@ -151,8 +151,8 @@ fn typed_requests_share_a_session_with_selection() {
             serde_json::from_str(&line).unwrap()
         };
         assert_eq!(receive(), json!({"version":1,"ready":true}));
-        let mut exchange = |request: &Value| {
-            writeln!(input, "{request}").unwrap();
+        let mut send = |line: &str| {
+            writeln!(input, "{line}").unwrap();
             input.flush().unwrap();
             receive()
         };
@@ -167,10 +167,23 @@ fn typed_requests_share_a_session_with_selection() {
             ],
             "cache":true
         });
-        let first = exchange(&select);
+        let first = send(&select.to_string());
         assert_eq!(first["id"], 1);
         assert_eq!(first["choice"], "payment");
         assert_eq!(first["cached"], false);
+
+        // Invalid clear frames must leave the selection available for the
+        // cache-hit check below. Raw strings retain duplicate field names.
+        for (line, id) in [
+            (r#"{"id":18,"op":"select","op":"clear"}"#, 18),
+            (r#"{"op":"clear","id":19,"id":19}"#, 19),
+            (r#"{"id":20,"op":"clear","extra":null}"#, 20),
+            (r#"{"id":21,"op":"clear"}{"id":22,"op":"clear"}"#, 0),
+            (r#"{"id":23,"op":"clear""#, 0),
+        ] {
+            assert_eq!(send(line), json!({"id":id,"error":"invalid_request"}));
+        }
+        let mut exchange = |request: &Value| send(&request.to_string());
 
         let mut typed = json!({
             "id":2,"op":"decide",

@@ -87,7 +87,6 @@ impl Settings {
 struct Request {
     #[serde(skip_serializing)]
     id: u64,
-    op: String,
     state: String,
     instructions: String,
     options: Vec<(String, String)>,
@@ -145,7 +144,6 @@ fn error_code(error: Error) -> &'static str {
 #[serde(deny_unknown_fields)]
 struct TypedRequest {
     id: u64,
-    op: String,
     state: String,
     schema: Value,
     #[serde(default = "automatic")]
@@ -156,16 +154,89 @@ struct TypedRequest {
 
 impl Request {
     fn valid(&self) -> bool {
-        self.op == "select"
-            && self.id > 0
-            && self.id <= MAX_ID
-            && (1..=90).contains(&self.options.len())
+        (1..=90).contains(&self.options.len())
             && self
                 .options
                 .iter()
                 .all(|(name, _)| name.len() <= 512 && !name.chars().any(char::is_control))
             && valid_language(&self.language)
     }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Frame {
+    Select(Request),
+    Decide(TypedRequest),
+    Clear {
+        id: u64,
+    },
+    Predict {
+        id: u64,
+        state: String,
+        questions: Vec<predict::Field>,
+        #[serde(default = "automatic")]
+        language: String,
+        #[serde(default, deserialize_with = "predict::present")]
+        min_confidence: Option<f64>,
+    },
+    PredictBatch {
+        id: u64,
+        states: Vec<String>,
+        questions: Vec<predict::Field>,
+        #[serde(default = "automatic")]
+        language: String,
+        #[serde(default, deserialize_with = "predict::present")]
+        min_confidence: Option<f64>,
+        #[serde(default = "one")]
+        batch_size: usize,
+    },
+    PredictLong {
+        id: u64,
+        state: String,
+        questions: Vec<predict::Field>,
+        #[serde(default = "automatic")]
+        language: String,
+        #[serde(default = "one")]
+        batch_size: usize,
+        #[serde(default, deserialize_with = "predict::present")]
+        window: Option<usize>,
+        #[serde(default, deserialize_with = "predict::present")]
+        stride: Option<usize>,
+    },
+}
+
+fn one() -> usize {
+    1
+}
+
+// Decode the tagged frame directly. Going through Value on valid requests
+// would discard duplicate keys before serde can reject them.
+fn decode(line: &[u8]) -> Result<(u64, Frame), u64> {
+    // Struct and tagged-enum deserializers can also accept positional arrays.
+    if !line.trim_ascii_start().starts_with(b"{") {
+        return Err(0);
+    }
+    let frame = serde_json::from_slice::<Frame>(line).map_err(|_| {
+        // Only rejected frames need a separate lookup for the reply ID.
+        serde_json::from_slice::<Value>(line)
+            .ok()
+            .and_then(|v| v["id"].as_u64())
+            .filter(|id| (1..=MAX_ID).contains(id))
+            .unwrap_or_default()
+    })?;
+    let id = match &frame {
+        Frame::Select(request) => request.id,
+        Frame::Decide(request) => request.id,
+        Frame::Clear { id }
+        | Frame::Predict { id, .. }
+        | Frame::PredictBatch { id, .. }
+        | Frame::PredictLong { id, .. } => *id,
+    };
+    if !(1..=MAX_ID).contains(&id) {
+        return Err(0);
+    }
+    Ok((id, frame))
 }
 
 struct CachedSelection {
@@ -263,9 +334,7 @@ impl Session {
     // Typed results can contain arbitrary caller labels. They are never cached.
     fn decide(&self, request: TypedRequest) -> Result<Value, &'static str> {
         use veya_core::{MinConfidence, PredictOptions};
-        if request.op != "decide"
-            || !(1..=MAX_ID).contains(&request.id)
-            || !valid_language(&request.language)
+        if !valid_language(&request.language)
             || !request
                 .schema
                 .get("properties")
@@ -350,25 +419,18 @@ impl Session {
     }
 
     fn handle(&mut self, line: &[u8]) -> Value {
-        let Ok(value) = serde_json::from_slice::<Value>(line) else {
-            return json!({"id":0, "error":"invalid_request"});
+        let (id, frame) = match decode(line) {
+            Ok(decoded) => decoded,
+            Err(id) => return json!({"id":id, "error":"invalid_request"}),
         };
-        let id = value["id"]
-            .as_u64()
-            .filter(|i| (1..=MAX_ID).contains(i))
-            .unwrap_or_default();
-        if id != 0 && value["op"] == "clear" && value.as_object().is_some_and(|o| o.len() == 2) {
-            self.cache.0.clear();
-            return json!({"id":id, "cleared":true});
-        }
-        let result = match value["op"].as_str() {
-            Some("predict" | "predict_batch" | "predict_long") => predict::run(self, line),
-            Some("decide") => serde_json::from_slice(line)
-                .map_err(|_| "invalid_request")
-                .and_then(|r| self.decide(r)),
-            _ => serde_json::from_slice(line)
-                .map_err(|_| "invalid_request")
-                .and_then(|r| self.select(r)),
+        let result = match frame {
+            Frame::Select(request) => self.select(request),
+            Frame::Decide(request) => self.decide(request),
+            Frame::Clear { .. } => {
+                self.cache.0.clear();
+                return json!({"id":id, "cleared":true});
+            }
+            prediction => predict::run(self, prediction),
         };
         result.unwrap_or_else(|code| json!({"id":id, "error":code}))
     }
