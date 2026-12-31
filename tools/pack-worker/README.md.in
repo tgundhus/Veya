@@ -1,4 +1,4 @@
-# Veya for Windows x64 · RC 3
+# Veya for Windows x64 · RC 4
 
 The Rust worker ranks options, scores questions and makes structured decisions on
 your computer. It receives requests through standard input. Closing input ends

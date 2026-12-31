@@ -3,7 +3,7 @@
 The worker kit builds independently from the Veya checkout, a local ONNX
 Runtime package, the Visual C++ runtime DLLs and a populated Cargo cache.
 Choose a fresh output folder. Each variant writes
-`veya-rust-windows-x64-rc3.zip` and its `.sha256` sidecar.
+`veya-rust-windows-x64-rc4.zip` and its `.sha256` sidecar.
 
 ## Build from local inputs
 
