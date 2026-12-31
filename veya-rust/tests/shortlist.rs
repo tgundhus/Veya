@@ -41,6 +41,32 @@ fn proportional_word_vectors_keep_caller_order_at_the_cutoff() {
 }
 
 #[test]
+fn sparse_lexical_queries_preserve_validation_cutoff_and_duplicate_weights() {
+    let entries = [
+        ("work", "CALENDAR calendar"),
+        ("calendar", "calendar calendar"),
+        ("notes", "quick notes"),
+        ("music", "radio"),
+    ];
+    for state in ["", "...", "☀ !"] {
+        let result = shortlist_choice(state, "", &entries, 2).unwrap();
+        assert_eq!(result.labels, ["work", "calendar"]);
+        assert_eq!(result.scores.unwrap(), [0.0, 0.0]);
+        assert!(!result.passthrough);
+        assert!(shortlist_choice(state, "", &[("a", ""), ("a", "")], 1).is_err());
+    }
+    let rank = shortlist_choice("", "calendar calendar", &entries, 2).unwrap();
+    assert_eq!(rank.labels, ["calendar", "work"]);
+    assert_eq!(rank.scores.unwrap(), [1.0, 0.5_f64.sqrt()]);
+    let rank = shortlist_choice("radio notes", "quick", &entries, 2).unwrap();
+    assert_eq!(rank.labels, ["notes", "music"]);
+    assert_eq!(
+        rank.scores.unwrap(),
+        [(2.0_f64 / 3.0).sqrt(), (1.0_f64 / 6.0).sqrt()]
+    );
+}
+
+#[test]
 fn large_lexical_cutoffs_preserve_unicode_terms_and_binary_weights() {
     // The capital dotted I expands when lowercased. A plain i is a different
     // term. Repeating the Norwegian word must not change a document's weight.

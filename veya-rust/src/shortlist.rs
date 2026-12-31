@@ -68,6 +68,18 @@ pub fn shortlist_choice(
         });
     }
     let query: HashSet<_> = words(state).chain(words(instructions)).collect();
+    if query.is_empty() {
+        return Ok(Shortlist {
+            labels: options[..k]
+                .iter()
+                .map(|&(label, _)| label.to_owned())
+                .collect(),
+            scores: Some(vec![0.0; k]),
+            n,
+            k,
+            passthrough: false,
+        });
+    }
     // Reuse storage for each small option, keeping repeated terms binary.
     let mut terms = Vec::new();
     let mut scores: Vec<_> = options
@@ -80,7 +92,16 @@ pub fn shortlist_choice(
             terms.dedup();
             // Rank squared cosines before rounding the square root. The
             // query length is common to every option and empty sets score 0.
-            let overlap = terms.iter().filter(|word| query.contains(*word)).count() as f64;
+            // Short commands often have only one or two distinct terms.
+            // Look those up in the sorted option instead of hashing every word.
+            let overlap = if query.len() <= 2 {
+                query
+                    .iter()
+                    .filter(|word| terms.binary_search(word).is_ok())
+                    .count()
+            } else {
+                terms.iter().filter(|word| query.contains(*word)).count()
+            } as f64;
             (index, overlap * overlap / terms.len().max(1) as f64)
         })
         .collect();
@@ -88,7 +109,7 @@ pub fn shortlist_choice(
     let rank = |a: &(usize, f64), b: &(usize, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
     scores.select_nth_unstable_by(k, rank);
     scores[..k].sort_unstable_by(rank);
-    let query_len = query.len().max(1) as f64;
+    let query_len = query.len() as f64;
     let (labels, scores) = scores
         .into_iter()
         .take(k)
