@@ -33,7 +33,35 @@ fn one_of(word: &str, candidates: &[&str]) -> bool {
     candidates.iter().any(|s| word.eq_ignore_ascii_case(s))
 }
 
+// Names and a destination can account for all the diacritics in an otherwise
+// English request. Only consume a complete short name, never a message body.
+fn recipient<'a>(mut words: impl Iterator<Item = &'a str>) -> bool {
+    let name = |word: &str| {
+        word.starts_with(char::is_alphabetic)
+            && word
+                .chars()
+                .all(|c| c.is_alphabetic() || matches!(c, '-' | '\'' | '’'))
+    };
+    if !words.next().is_some_and(name) {
+        return false;
+    }
+    let mut count = 1;
+    while let Some(word) = words.next() {
+        if one_of(word, &["in", "on", "via"]) {
+            return words.next().is_some_and(name) && words.next().is_none();
+        }
+        if count == 3 || !word.starts_with(char::is_uppercase) || !name(word) {
+            return false;
+        }
+        count += 1;
+    }
+    true
+}
+
 fn english_command(text: &str) -> bool {
+    if text.contains(['\n', '\r']) {
+        return false;
+    }
     let mut words = text
         .trim()
         .trim_end_matches(['.', '?', '!'])
@@ -43,28 +71,31 @@ fn english_command(text: &str) -> bool {
     let Some(verb) = words.next() else {
         return false;
     };
+    if one_of(verb, &["call", "contact"])
+        || (one_of(verb, &["write", "reply"])
+            && words.next_if(|w| w.eq_ignore_ascii_case("to")).is_some())
+    {
+        return recipient(words);
+    }
     if one_of(verb, &["send", "write", "forward"]) {
-        // Only discount the recipient in a complete English request. Do not
-        // discard a following message body or another line of conversation.
         let _ = words.next_if(|w| one_of(w, &["a", "an", "the"]));
-        if !words
+        return words
             .next()
             .is_some_and(|w| one_of(w, &["note", "message", "email", "text", "reply"]))
-            || !words.next().is_some_and(|w| w.eq_ignore_ascii_case("to"))
-            || text.contains(['\n', '\r'])
-        {
-            return false;
-        }
-        return words.peek().is_some()
-            && words.enumerate().all(|(index, word)| {
-                index < 3
-                    && (index == 0 || word.starts_with(char::is_uppercase))
-                    && word
-                        .chars()
-                        .all(|c| c.is_alphabetic() || matches!(c, '-' | '\'' | '’'))
-            });
+            && words.next().is_some_and(|w| w.eq_ignore_ascii_case("to"))
+            && recipient(words);
     }
-    if one_of(verb, &["call", "open", "use"]) {
+    if verb.eq_ignore_ascii_case("open") {
+        let _ = words.next_if(|w| one_of(w, &["my", "the", "a"]));
+        if words
+            .next_if(|w| one_of(w, &["chat", "conversation"]))
+            .is_some()
+        {
+            return words.next().is_some_and(|w| w.eq_ignore_ascii_case("with"))
+                && recipient(words);
+        }
+    }
+    if one_of(verb, &["open", "use"]) {
         return words
             .next()
             .is_some_and(|w| w.eq_ignore_ascii_case("vi") || w.eq_ignore_ascii_case("min"))
@@ -94,7 +125,7 @@ fn english_command(text: &str) -> bool {
 // Laya 0.7.1 handles scripts, diacritics, Swedish and mixed-language lines. Extend its
 // English/undecided results with additional Bokmål evidence. Shared words
 // can support a decision without implying any particular Scandinavian language.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Evidence {
     words: usize,
     english: usize,
@@ -199,6 +230,39 @@ fn nordic_prefix(text: &str) -> bool {
     if verb.eq_ignore_ascii_case("spill") {
         return one_of(next, &["av", "musikk", "musikken"]);
     }
+    if one_of(verb, &["neste", "forrige", "ny", "lukk"]) {
+        return one_of(
+            next,
+            &["fane", "fanen", "vindu", "vinduet", "side", "siden"],
+        );
+    }
+    if one_of(verb, &["start", "stopp", "avbryt", "fortsett", "pause"])
+        && one_of(
+            next,
+            &[
+                "opptak",
+                "opptaket",
+                "opptaking",
+                "opptakene",
+                "avspilling",
+                "avspillingen",
+            ],
+        )
+    {
+        return true;
+    }
+    if verb.eq_ignore_ascii_case("bruk") && next.starts_with(char::is_uppercase) {
+        return true;
+    }
+    if verb.eq_ignore_ascii_case("bytt") {
+        return one_of(next, &["til", "mellom"]) && words.next().is_some();
+    }
+    if verb.eq_ignore_ascii_case("hvilken") {
+        return one_of(next, &["app", "versjon", "fil", "mappe", "side"]);
+    }
+    if verb.eq_ignore_ascii_case("zoom") {
+        return matches!(next, "inn" | "ut");
+    }
     let pronouns = ["vi", "du", "dere", "han", "hun", "jeg"];
     let verbs = ["kan", "vil", "har", "er", "skal", "kommer", "skulle"];
     if one_of(verb, &pronouns) {
@@ -207,12 +271,30 @@ fn nordic_prefix(text: &str) -> bool {
     if one_of(next, &pronouns) {
         return one_of(verb, &verbs);
     }
-    one_of(verb, &["les", "hent", "vis", "finn", "se"])
+    let lookup = one_of(verb, &["les", "hent", "vis", "finn", "se"]);
+    // A bare "Finn Kari" can also be a person's name. Look for a location
+    // ("Finn Kari i chatten") or an article and a noun ("Finn en kontakt").
+    if lookup && next == "de" {
+        return words
+            .next()
+            .is_some_and(|w| one_of(w, &["siste", "nye", "neste", "forrige", "nyeste"]));
+    }
+    if matches!(next, "den" | "en" | "et" | "nytt") {
+        return (lookup || one_of(verb, &["opprett", "lag", "start"])) && words.next().is_some();
+    }
+    if verb.eq_ignore_ascii_case("finn")
+        && next.starts_with(char::is_uppercase)
+        && words.next() == Some("i")
+        && words.next().is_some()
+    {
+        return true;
+    }
+    lookup
         && one_of(
             next,
             &[
                 "ny", "nye", "siste", "min", "mine", "post", "posten", "epost", "eposten",
-                "e-post", "e-posten", "melding",
+                "e-post", "e-posten", "melding", "alle",
             ],
         )
 }
@@ -228,7 +310,9 @@ fn nordic(text: &str, segment: bool) -> bool {
         return false;
     }
     let mut evidence = Evidence::default();
-    let mut no_caps = Evidence::default();
+    // For ordinary prose both readings are identical. Only start a
+    // second tally at the first acronym that it actually excludes.
+    let mut no_caps: Option<Evidence> = None;
     let mut first = None;
     let mut distinct = false;
     let mut has_lower = false;
@@ -256,11 +340,15 @@ fn nordic(text: &str, segment: bool) -> bool {
                 lower = word.to_lowercase();
                 lower.as_str()
             };
+            if !long_caps {
+                if caps && len > 1 {
+                    no_caps.get_or_insert_with(|| evidence.clone());
+                } else if let Some(prose) = &mut no_caps {
+                    prose.add(key);
+                }
+            }
             if evidence.add(key) && segment {
                 distinct |= !first.get_or_insert(word).eq_ignore_ascii_case(word);
-            }
-            if !caps || len == 1 {
-                no_caps.add(key);
             }
         }
     }
@@ -286,7 +374,7 @@ fn nordic(text: &str, segment: bool) -> bool {
     if !has_lower {
         return long_word && evidence.long_hit;
     }
-    long_caps || no_caps.bokmal(text)
+    long_caps || no_caps.is_none_or(|prose| prose.bokmal(text))
 }
 
 #[cfg(test)]
@@ -367,6 +455,75 @@ mod tests {
             "Spill the tea",
         ] {
             assert!(!use_multilingual(state, "auto"), "{state}");
+        }
+    }
+
+    #[test]
+    fn short_norwegian_requests_need_a_compatible_pair() {
+        for state in [
+            "Bytt til e-post",
+            "Bytt til neste fane",
+            "Forrige fane",
+            "Neste fane og zoom inn",
+            "Ny fane",
+            "Zoom inn",
+            "Lukk vinduet",
+            "Vis alle kontakter",
+            "Start opptak",
+            "Avbryt opptaket",
+            "Stopp avspillingen",
+            "Bruk Editor",
+            "Les de siste meldingene",
+            "Finn en kontakt",
+            "Finn Kari i chatten",
+            "Hvilken versjon er det?",
+            "Opprett en ny avtale",
+            "Start et nytt notat",
+            "Les den siste mailen",
+        ] {
+            assert!(use_multilingual(state, "auto"), "{state}");
+            assert!(!use_multilingual(state, "en"), "{state}");
+        }
+        for state in [
+            "What does neste fane mean?",
+            "Open Zoom Inn",
+            "Start NY Times",
+            "Start recording",
+            "Les de Vries",
+            "What does bruk mean?",
+            "Finn Christian",
+            "Finn Den",
+            "Call Finn in the morning",
+            "Bytt",
+        ] {
+            assert!(!use_multilingual(state, "auto"), "{state}");
+        }
+    }
+
+    #[test]
+    fn a_complete_english_request_can_name_a_recipient_and_destination() {
+        for state in [
+            "Call Øystein Fjellby",
+            "Contact Bjørn",
+            "Please write to Åse",
+            "Reply to Renée",
+            "Open my chat with Bjørn",
+            "Open the conversation with Åse",
+            "Send a note to Øystein in Chat",
+            "Write a message to Øystein Fjellby on Mobile.",
+            "Call Bjørn via Phone",
+        ] {
+            assert!(!use_multilingual(state, "auto"), "{state}");
+            assert!(use_multilingual(state, "nb-NO"), "{state}");
+        }
+        for state in [
+            "Write to Bjørn: Åpne døren",
+            "Call Bjørn og Åse",
+            "Open my chat with Bjørn\nHjelp meg med dette",
+            "Send a note to Øystein in Chat: Når kommer du?",
+            "Reply to 李: 请帮我解决问题",
+        ] {
+            assert!(use_multilingual(state, "auto"), "{state}");
         }
     }
 

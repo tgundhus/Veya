@@ -266,12 +266,15 @@ fn typed_requests_share_a_session_with_selection() {
         if multilingual.is_some() {
             let routed = exchange(&json!({
                 "id":17, "op":"predict_batch",
-                "states":["Les siste e-post", "Set a 10 min timer", "Send til Johan"],
+                "states":["Les siste e-post", "Set a 10 min timer", "Send til Johan",
+                    "Open my chat with Bjørn", "Bytt til neste fane"],
                 "questions":[{"id":"urgent","type":"noul","instructions":"Is it urgent?"}]
             }));
             assert_eq!(routed["rows"][0]["model"], "multilingual");
             assert_eq!(routed["rows"][1]["model"], "english");
             assert_eq!(routed["rows"][2]["model"], "multilingual");
+            assert_eq!(routed["rows"][3]["model"], "english");
+            assert_eq!(routed["rows"][4]["model"], "multilingual");
         }
         assert_eq!(
             exchange(&json!({"id":7,"op":"clear"})),
