@@ -170,8 +170,10 @@ below is the worker's reply.
 {"id":5,"error":"invalid_request"}
 ```
 
-Invalid requests return `invalid_request`. An invalid or missing id, or a
-frame that cannot be parsed, returns id 0. Other codes include `truncated`,
+Invalid requests return `invalid_request`. An invalid or missing id, conflicting
+top-level ids, or a frame that cannot be parsed returns id 0. Repeating the
+same valid id rejects the frame but preserves that id in the error reply.
+Other codes include `truncated`,
 `invalid_output`, `inference_failed` and `response_too_large`. Error frames
 omit input text. Oversized or unterminated input frames close the pipe.
 Discard the child on missing, malformed or out-of-sequence replies. A cancelled

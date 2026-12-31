@@ -63,6 +63,21 @@ fn malformed_frames_recover_only_a_valid_correlation_id() {
 }
 
 #[test]
+fn conflicting_correlation_ids_never_name_an_unrelated_request() {
+    for frame in [
+        r#"{"id":13,"op":"clear","id":41}"#,
+        r#"{"op":"clear","id":13,"\u0069d":41}"#,
+        r#"{"id":null,"op":"clear","id":41}"#,
+        r#"{"id":"41","op":"unknown","id":41}"#,
+        r#"{"id":0,"id":41,"op":"clear"}"#,
+    ] {
+        assert_eq!(decode(frame.as_bytes()).err(), Some(0), "{frame}");
+    }
+    let nested = br#"{"id":13,"op":"clear","extra":{"id":41}}"#;
+    assert_eq!(decode(nested).err(), Some(13));
+}
+
+#[test]
 fn nested_decision_fields_cannot_replace_an_earlier_definition() {
     for schema in [
         r#"{"properties":{"team":{"enum":["a"]},"team":{"enum":["b"]}}}"#,

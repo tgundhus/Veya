@@ -177,6 +177,7 @@ fn typed_requests_share_a_session_with_selection() {
         for (line, id) in [
             (r#"{"id":18,"op":"select","op":"clear"}"#, 18),
             (r#"{"op":"clear","id":19,"id":19}"#, 19),
+            (r#"{"id":13,"op":"clear","id":41}"#, 0),
             (r#"{"id":20,"op":"clear","extra":null}"#, 20),
             (r#"{"id":21,"op":"clear"}{"id":22,"op":"clear"}"#, 0),
             (r#"{"id":23,"op":"clear""#, 0),

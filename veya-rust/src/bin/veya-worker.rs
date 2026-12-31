@@ -213,6 +213,41 @@ fn one() -> usize {
     1
 }
 
+// A rejected frame may still identify its caller. Reading the whole object
+// into Value would silently pick the last of two conflicting IDs.
+fn rejected_id(line: &[u8]) -> serde_json::Result<u64> {
+    struct ReplyId;
+
+    impl<'de> serde::de::Visitor<'de> for ReplyId {
+        type Value = u64;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a frame with an unambiguous id")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<u64, A::Error> {
+            let mut id = None;
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "id" {
+                    let value = map.next_value::<u64>()?;
+                    if !(1..=MAX_ID).contains(&value) || id.is_some_and(|old| old != value) {
+                        return Err(serde::de::Error::custom("invalid reply id"));
+                    }
+                    id = Some(value);
+                } else {
+                    map.next_value::<Value>()?;
+                }
+            }
+            Ok(id.unwrap_or_default())
+        }
+    }
+
+    let mut parser = serde_json::Deserializer::from_slice(line);
+    let id = serde::Deserializer::deserialize_map(&mut parser, ReplyId)?;
+    parser.end()?;
+    Ok(id)
+}
+
 // Decode the tagged frame directly. Going through Value on valid requests
 // would discard duplicate keys before serde can reject them.
 fn decode(line: &[u8]) -> Result<(u64, Frame), u64> {
@@ -220,14 +255,8 @@ fn decode(line: &[u8]) -> Result<(u64, Frame), u64> {
     if !line.trim_ascii_start().starts_with(b"{") {
         return Err(0);
     }
-    let frame = serde_json::from_slice::<Frame>(line).map_err(|_| {
-        // Only rejected frames need a separate lookup for the reply ID.
-        serde_json::from_slice::<Value>(line)
-            .ok()
-            .and_then(|v| v["id"].as_u64())
-            .filter(|id| (1..=MAX_ID).contains(id))
-            .unwrap_or_default()
-    })?;
+    let frame =
+        serde_json::from_slice::<Frame>(line).map_err(|_| rejected_id(line).unwrap_or_default())?;
     let id = match &frame {
         Frame::Select(request) => request.id,
         Frame::Decide(request) => request.id,
