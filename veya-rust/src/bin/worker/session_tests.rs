@@ -63,6 +63,29 @@ fn malformed_frames_recover_only_a_valid_correlation_id() {
 }
 
 #[test]
+fn nested_decision_fields_cannot_replace_an_earlier_definition() {
+    for schema in [
+        r#"{"properties":{"team":{"enum":["a"]},"team":{"enum":["b"]}}}"#,
+        r#"{"properties":{"team":{"enum":["a"],"\u0065num":["b"]}}}"#,
+        r#"{"properties":{"team":{"anyOf":[{"type":"boolean","type":"integer"}]}}}"#,
+    ] {
+        let frame = format!(r#"{{"id":7,"op":"decide","state":"x","schema":{schema}}}"#);
+        assert_eq!(decode(frame.as_bytes()).err(), Some(7), "{frame}");
+    }
+    let schema = json!({"properties":{
+        "priority":{"type":"integer","minimum":-1,"maximum":2},
+        "urgent":{"enum":[true,false]},
+        "score":{"enum":[1.25,2.75]},
+        "team":{"enum":["a","b"],"description":"Which team?"}
+    }});
+    let request = json!({"id":8,"op":"decide","state":"x","schema":schema});
+    let Ok((8, Frame::Decide(frame))) = decode(&serde_json::to_vec(&request).unwrap()) else {
+        panic!("valid schema failed to decode");
+    };
+    assert_eq!(frame.schema, schema);
+}
+
+#[test]
 #[ignore = "release-mode worker decoder microbenchmark, no model or pipe"]
 fn selection_decode_timings() {
     use std::hint::black_box;

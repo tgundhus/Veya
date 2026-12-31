@@ -180,6 +180,10 @@ fn typed_requests_share_a_session_with_selection() {
             (r#"{"id":20,"op":"clear","extra":null}"#, 20),
             (r#"{"id":21,"op":"clear"}{"id":22,"op":"clear"}"#, 0),
             (r#"{"id":23,"op":"clear""#, 0),
+            (
+                r#"{"id":24,"op":"decide","state":"x","schema":{"properties":{"team":{"enum":["a"],"enum":["b"]}}}}"#,
+                24,
+            ),
         ] {
             assert_eq!(send(line), json!({"id":id,"error":"invalid_request"}));
         }

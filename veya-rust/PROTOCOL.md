@@ -57,6 +57,9 @@ for that field. Unconstrained strings and nested objects are unsupported.
 {"id":3,"op":"decide","state":"I forgot my password and need help urgently.","min_confidence":0.75,"schema":{"type":"object","properties":{"team":{"enum":["payment","delivery","access"],"description":"Which team should help?"},"urgent":{"type":"boolean","description":"Does the user request urgent help?"},"priority":{"type":"integer","minimum":1,"maximum":3}}}}
 ```
 
+Every object in the schema must have unique keys. Repeating a field or
+constraint returns `invalid_request` before inference.
+
 The reply contains a value for each field. An optional `min_confidence` in
 [0, 1] gates each field independently. Below-threshold fields become JSON
 null. Omitting the threshold leaves the gate off. An explicit

@@ -19,6 +19,8 @@ mod cli;
 mod graph;
 #[path = "worker/predict.rs"]
 mod predict;
+#[path = "worker/schema.rs"]
+mod schema;
 #[cfg(test)]
 #[path = "worker/session_tests.rs"]
 mod session_tests;
@@ -145,6 +147,7 @@ fn error_code(error: Error) -> &'static str {
 struct TypedRequest {
     id: u64,
     state: String,
+    #[serde(deserialize_with = "schema::unique_keys")]
     schema: Value,
     #[serde(default = "automatic")]
     language: String,
