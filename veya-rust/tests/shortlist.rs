@@ -191,6 +191,42 @@ fn presets_keep_their_typed_question_contract() {
 
 #[test]
 #[ignore = "requires local English ONNX export and ONNX Runtime"]
+fn native_reductions_reject_ambiguous_options_before_narrowing() -> Result<(), Error> {
+    let engine = Engine::open(
+        std::env::var_os("VEYA_TEST_MODEL").expect("set VEYA_TEST_MODEL"),
+        std::env::var_os("ORT_DYLIB_PATH").expect("set ORT_DYLIB_PATH"),
+        2.try_into().unwrap(),
+    )?;
+    for (label, description) in [
+        ("inbox: work", json!(null)),
+        ("inbox: work", json!("")),
+        (" ", json!("company")),
+    ] {
+        let questions = QuestionSet::new().with(
+            "mailbox",
+            Question::choice(
+                "Which mailbox?",
+                [
+                    ("inbox", json!("work")),
+                    ("personal", json!(null)),
+                    (label, description),
+                ],
+            )?,
+        )?;
+        assert!(matches!(
+            engine.predict_shortlist("work", &questions, |_| panic!("unexpected embedding"), 2),
+            Err(Error::InvalidChoice(_))
+        ));
+        assert!(matches!(
+            engine.predict_tournament("work", &questions, 2),
+            Err(Error::InvalidChoice(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local English ONNX export and ONNX Runtime"]
 fn native_reductions_preserve_mixed_questions() -> Result<(), Error> {
     let engine = Engine::open(
         std::env::var_os("VEYA_TEST_MODEL").expect("set VEYA_TEST_MODEL"),

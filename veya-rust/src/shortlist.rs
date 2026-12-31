@@ -177,8 +177,27 @@ impl LayaPredictor for Checked<'_> {
 impl Engine {
     fn checked_rounds(
         &self,
+        questions: &QuestionSet,
         run: impl FnOnce(&dyn LayaPredictor) -> laya::Result<Prediction>,
     ) -> Result<Prediction, Error> {
+        // A reduction can discard a colliding option before the engine ever
+        // sees both. Check each original catalog using Laya's exact rendering.
+        for (_, question) in questions.iter() {
+            let Some(choice) = question.as_choice() else {
+                continue;
+            };
+            if choice.labels().any(|label| label.trim().is_empty()) {
+                return Err(Error::InvalidChoice("labels must be nonblank"));
+            }
+            if choice.labels().any(|label| label.contains(": ")) {
+                let mut seen = HashSet::with_capacity(choice.options().len());
+                for text in laya::SequenceBuilder::render_options(question) {
+                    if !seen.insert(text) {
+                        return Err(Error::InvalidChoice("option texts must be distinct"));
+                    }
+                }
+            }
+        }
         let predictor = Checked {
             engine: self,
             error: OnceLock::new(),
@@ -197,7 +216,7 @@ impl Engine {
         embed: impl Fn(&[String]) -> laya::Result<Vec<Vec<f64>>>,
         k: usize,
     ) -> Result<Prediction, Error> {
-        self.checked_rounds(|predictor| {
+        self.checked_rounds(questions, |predictor| {
             LayaShortlist::predict(predictor, state, questions, embed, k)
         })
     }
@@ -210,7 +229,7 @@ impl Engine {
         questions: &QuestionSet,
         group_size: usize,
     ) -> Result<Prediction, Error> {
-        self.checked_rounds(|predictor| {
+        self.checked_rounds(questions, |predictor| {
             LayaShortlist::predict_tournament(predictor, state, questions, group_size)
         })
     }
