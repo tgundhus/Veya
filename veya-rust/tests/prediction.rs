@@ -311,6 +311,10 @@ fn check_single_row_hooks(engine: &Engine) -> Result<(), Error> {
     let state = "Please help urgently.";
     let current = engine.predict(state, &questions)?;
     let unrelated = engine.predict("This can wait.", &questions)?;
+    let cached = current.clone();
+    let hooks = CallHooks::new().on_predict_start(move |ctx| ctx.skip(vec![cached.clone()]));
+    let scan = engine.predict_long(state, &questions, &LongOptions::new().hooks(hooks))?;
+    assert_eq!(scan.scan_usage().unwrap().windows, 0);
     for extra in [false, true] {
         let cached = current.clone();
         let other = unrelated.clone();
@@ -325,6 +329,10 @@ fn check_single_row_hooks(engine: &Engine) -> Result<(), Error> {
                 }
                 Ok(())
             });
+        assert!(matches!(
+            engine.predict_long(state, &questions, &LongOptions::new().hooks(hooks.clone())),
+            Err(Error::InvalidOutput)
+        ));
         let options = PredictOptions::new().hooks(hooks);
         assert!(matches!(
             engine.predict_with_options(state, &questions, &options),

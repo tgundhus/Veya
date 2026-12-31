@@ -335,7 +335,33 @@ impl Engine {
         questions: &QuestionSet,
         options: &LongOptions,
     ) -> Result<Prediction, Error> {
-        let result = self.0.predict_long(state, questions, options)?;
+        let result = if options.hooks.is_empty() {
+            self.0.predict_long(state, questions, options)?
+        } else {
+            // For a single window Laya keeps only the first row after end
+            // hooks. Observe the count before that projection so an unrelated
+            // cached row cannot silently displace the document's prediction.
+            let rows = std::sync::Arc::new(std::sync::OnceLock::new());
+            let observed = rows.clone();
+            let mut checked = options.clone();
+            checked.hooks = checked.hooks.on_predict_end(move |ctx| {
+                if ctx.error.is_none() {
+                    let _ = observed.set(ctx.results.as_ref().map_or(0, Vec::len));
+                }
+                Ok(())
+            });
+            let output = self.0.predict_long(state, questions, &checked);
+            if rows.get() == Some(&0) {
+                return Err(Error::InvalidOutput);
+            }
+            let result = output?;
+            // A cached document has one answer and zero scanned windows.
+            let scan = result.scan_usage().ok_or(Error::InvalidOutput)?;
+            if rows.get().copied() != Some(scan.windows.max(1)) {
+                return Err(Error::InvalidOutput);
+            }
+            result
+        };
         validate(&result, questions)?;
         validate_gates(&result, None)?;
         Ok(result)
