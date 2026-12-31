@@ -1,6 +1,7 @@
 //! Narrow large choice catalogs before model inference. Scores from a reduced
 //! question apply only to the retained labels. Use a separate action policy.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -31,10 +32,16 @@ pub struct Tournament {
     pub rounds: usize,
 }
 
-fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+fn words(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
-        .map(str::to_lowercase)
+        .map(|word| {
+            if word.is_ascii() && !word.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Borrowed(word)
+            } else {
+                Cow::Owned(word.to_lowercase())
+            }
+        })
 }
 
 /// Rank by the cosine of binary word vectors. This deterministic local fallback
@@ -61,22 +68,31 @@ pub fn shortlist_choice(
         });
     }
     let query: HashSet<_> = words(state).chain(words(instructions)).collect();
+    // Reuse storage for each small option, keeping repeated terms binary.
+    let mut terms = Vec::new();
     let mut scores: Vec<_> = options
         .iter()
-        .map(|&(label, description)| {
-            let terms: HashSet<_> = words(label).chain(words(description)).collect();
+        .enumerate()
+        .map(|(index, &(label, description))| {
+            terms.clear();
+            terms.extend(words(label).chain(words(description)));
+            terms.sort_unstable();
+            terms.dedup();
             // Rank squared cosines before rounding the square root. The
             // query length is common to every option and empty sets score 0.
-            let overlap = terms.intersection(&query).count() as f64;
-            (label, overlap * overlap / terms.len().max(1) as f64)
+            let overlap = terms.iter().filter(|word| query.contains(*word)).count() as f64;
+            (index, overlap * overlap / terms.len().max(1) as f64)
         })
         .collect();
-    scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+    // Include the caller's index so even a tie spanning the cutoff is stable.
+    let rank = |a: &(usize, f64), b: &(usize, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    scores.select_nth_unstable_by(k, rank);
+    scores[..k].sort_unstable_by(rank);
     let query_len = query.len().max(1) as f64;
     let (labels, scores) = scores
         .into_iter()
         .take(k)
-        .map(|(label, score)| (label.to_owned(), (score / query_len).sqrt()))
+        .map(|(index, score)| (options[index].0.to_owned(), (score / query_len).sqrt()))
         .unzip();
     Ok(Shortlist {
         labels,

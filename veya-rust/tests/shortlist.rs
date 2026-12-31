@@ -41,6 +41,38 @@ fn proportional_word_vectors_keep_caller_order_at_the_cutoff() {
 }
 
 #[test]
+fn large_lexical_cutoffs_preserve_unicode_terms_and_binary_weights() {
+    // The capital dotted I expands when lowercased. A plain i is a different
+    // term. Repeating the Norwegian word must not change a document's weight.
+    let names: Vec<_> = (0..1000).map(|i| format!("app{i}")).collect();
+    let descriptions = ["istanbul", "Åpne åPNE", "notes", "åpne ÅPNE İSTANBUL"];
+    let options: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.as_str(), descriptions[i % 4]))
+        .collect();
+    let expected: Vec<_> = (3..1000)
+        .step_by(4)
+        .chain((1..1000).step_by(4))
+        .chain((0..1000).step_by(2))
+        .collect();
+    for k in [1, 8, 250, 301, 500, 999] {
+        let result = shortlist_choice("ÅPNE", "İstanbul", &options, k).unwrap();
+        let scores = result.scores.unwrap();
+        assert_eq!((result.labels.len(), scores.len()), (k, k));
+        for (rank, &index) in expected[..k].iter().enumerate() {
+            assert_eq!(result.labels[rank], names[index]);
+            let cosine = match index % 4 {
+                3 => 2.0 / 6.0_f64.sqrt(),
+                1 => 0.5,
+                _ => 0.0,
+            };
+            assert!((scores[rank] - cosine).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
 fn embedding_ranking_uses_signed_cosines_and_a_caller_owned_cache() {
     let cache = CachedEmbed::with_maxsize(
         |texts| {
