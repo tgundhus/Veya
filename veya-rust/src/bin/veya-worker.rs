@@ -468,11 +468,33 @@ impl Session {
     }
 }
 
+// A batch repeats the catalog in each row. Stop at the wire budget without
+// exposing a partial frame or allocating space for the entire rejected reply.
+struct ReplyBuffer(Vec<u8>);
+
+impl Write for ReplyBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_LINE - self.0.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn write_reply(out: &mut impl Write, reply: &Value) -> io::Result<bool> {
-    let encoded = serde_json::to_vec(reply)?;
-    let fits = encoded.len() <= MAX_LINE;
+    let mut encoded = ReplyBuffer(Vec::with_capacity(128));
+    let fits = match serde_json::to_writer(&mut encoded, reply) {
+        Ok(()) => true,
+        Err(err) if err.io_error_kind() == Some(io::ErrorKind::WriteZero) => false,
+        Err(err) => return Err(err.into()),
+    };
     if fits {
-        out.write_all(&encoded)?;
+        out.write_all(&encoded.0)?;
         out.write_all(b"\n")?;
     } else {
         writeln!(

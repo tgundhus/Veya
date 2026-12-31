@@ -3,6 +3,30 @@ use std::sync::Mutex;
 use std::thread;
 
 #[test]
+fn reply_limit_counts_encoded_bytes_and_never_leaks_a_partial_frame() {
+    let mut reply = json!({"id":MAX_ID,"note":"ø\n\""});
+    let padding = MAX_LINE - serde_json::to_vec(&reply).unwrap().len();
+    reply["note"] = format!("ø\n\"{}", "x".repeat(padding)).into();
+    let mut out = Vec::new();
+    assert!(write_reply(&mut out, &reply).unwrap());
+    assert_eq!(out.len(), MAX_LINE + 1);
+    assert_eq!(out, format!("{reply}\n").as_bytes());
+    reply["note"] = format!("{}x", reply["note"].as_str().unwrap()).into();
+    out.clear();
+    assert!(!write_reply(&mut out, &reply).unwrap());
+    assert!(write_reply(&mut out, &json!({"id":1})).unwrap());
+    let error = json!({"id":MAX_ID, "error":"response_too_large"});
+    assert_eq!(out, format!("{error}\n{{\"id\":1}}\n").as_bytes());
+
+    let mut buffer = ReplyBuffer(Vec::new());
+    buffer.write_all(&[0; 17]).unwrap();
+    let oversized = vec![0; MAX_LINE * 4];
+    let err = buffer.write_all(&oversized).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+    assert_eq!(buffer.0.len(), 17);
+}
+
+#[test]
 fn decode_keeps_catalog_order_defaults_and_id_independent_cache_keys() {
     let payload = br#" {"id":7,"state":"Find a document","options":[["z","last"],["a","first"]],"instructions":"Which?","cache":true,"op":"select"} "#;
     let Ok((7, Frame::Select(first))) = decode(payload) else {
