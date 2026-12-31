@@ -81,6 +81,27 @@ fn named_outcomes_do_not_replace_their_descriptions() {
 }
 
 #[test]
+fn every_prediction_mode_requires_named_question_fields() {
+    for mut request in [
+        json!({"id":27,"op":"predict","state":"x"}),
+        json!({"id":27,"op":"predict_batch","states":["x"]}),
+        json!({"id":27,"op":"predict_long","state":"x"}),
+    ] {
+        request["questions"] = json!([field("valid")]);
+        assert!(parse(&request).is_ok());
+        for positional in [
+            json!(["choice", "id", "Team?", [["a", "sales"], ["b", "ops"]]]),
+            json!(["score", "id", "Priority?", ["low", "high"]]),
+            json!(["noul", "id", "Urgent?", "No", "Yes"]),
+        ] {
+            request["questions"] = json!([field("valid"), positional]);
+            let wire = serde_json::to_vec(&request).unwrap();
+            assert!(matches!(decode(&wire), Err(27)), "{request}");
+        }
+    }
+}
+
+#[test]
 fn rejects_ambiguous_requests_and_unsupported_options() {
     let request = json!({"id":1,"op":"predict","state":"x","questions":[field("q")]});
     assert!(parse(&request).is_ok());

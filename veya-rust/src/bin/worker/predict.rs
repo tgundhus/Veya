@@ -30,34 +30,42 @@ pub(super) fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct NoulLabels {
+struct NoulLabels {
     #[serde(rename = "false")]
     negative: String,
     #[serde(rename = "true")]
     positive: String,
 }
 
-// A derived struct also accepts a positional JSON array. Require explicit
-// outcome names so swapping the order cannot invert a Boolean decision.
-fn named_labels<'de, D: Deserializer<'de>>(input: D) -> Result<Option<NoulLabels>, D::Error> {
-    struct Named;
-    impl<'de> serde::de::Visitor<'de> for Named {
-        type Value = NoulLabels;
+// Derived structs and tagged enum variants also accept positional arrays.
+// Require names without going through Value, which would lose duplicate keys.
+fn object<'de, T: Deserialize<'de>, D: Deserializer<'de>>(input: D) -> Result<T, D::Error> {
+    struct Named<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Named<T> {
+        type Value = T;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("an object with false and true labels")
+            f.write_str("an object with named fields")
         }
 
-        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<NoulLabels, A::Error> {
-            NoulLabels::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
         }
     }
-    input.deserialize_map(Named).map(Some)
+    input.deserialize_map(Named(std::marker::PhantomData))
+}
+
+fn named_labels<'de, D: Deserializer<'de>>(input: D) -> Result<Option<NoulLabels>, D::Error> {
+    object(input).map(Some)
 }
 
 #[derive(Deserialize)]
+#[serde(transparent)]
+pub(super) struct Field(#[serde(deserialize_with = "object")] QuestionSpec);
+
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Field {
+enum QuestionSpec {
     Choice {
         id: String,
         instructions: String,
@@ -89,9 +97,9 @@ fn questions(fields: Vec<Field>) -> Result<QuestionSet, &'static str> {
         return Err(INVALID);
     }
     let mut questions = QuestionSet::new();
-    for field in fields {
+    for Field(field) in fields {
         let (id, question) = match field {
-            Field::Choice {
+            QuestionSpec::Choice {
                 id,
                 instructions,
                 options,
@@ -105,7 +113,7 @@ fn questions(fields: Vec<Field>) -> Result<QuestionSet, &'static str> {
                     Question::choice(instructions, options).map_err(|_| INVALID)?,
                 )
             }
-            Field::Score {
+            QuestionSpec::Score {
                 id,
                 instructions,
                 levels,
@@ -118,7 +126,7 @@ fn questions(fields: Vec<Field>) -> Result<QuestionSet, &'static str> {
                     Question::score(instructions, levels).map_err(|_| INVALID)?,
                 )
             }
-            Field::Noul {
+            QuestionSpec::Noul {
                 id,
                 instructions,
                 if_false,
