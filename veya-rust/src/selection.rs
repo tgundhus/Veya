@@ -77,7 +77,7 @@ pub(crate) fn check_catalog(
         return Err(Error::InvalidChoice("provide a nonempty catalog"));
     }
     let candidates = options.iter().copied().chain(fallback);
-    let mut labels = HashSet::with_capacity(options.len());
+    let mut labels = HashSet::with_capacity(options.len() + usize::from(fallback.is_some()));
     let mut contains_separator = false;
     for (label, _) in candidates.clone() {
         if label.trim().is_empty() || !labels.insert(label) {
@@ -122,25 +122,39 @@ impl ChoicePolicy {
             options,
             Some((&self.fallback_label, &self.fallback_description)),
         )?;
-        let mut options = options.to_vec();
-        if self.canonical_order {
-            options.sort_unstable_by_key(|pair| pair.0);
-        }
-        let build = |group: &[(&str, &str)]| {
-            let question = Question::choice(instructions, group.iter().copied())?;
-            QuestionSet::new().with(ID, question)
+        let mut sorted;
+        let options = if self.canonical_order && !options.is_sorted_by_key(|pair| pair.0) {
+            sorted = options.to_vec();
+            sorted.sort_unstable_by_key(|pair| pair.0);
+            &sorted[..]
+        } else {
+            options
         };
-        let mut first = Vec::new();
-        let mut reversed = Vec::new();
+        fn build<'a>(
+            instructions: &str,
+            order: impl Iterator<Item = (&'a str, &'a str)>,
+        ) -> Result<QuestionSet, LayaError> {
+            QuestionSet::new().with(ID, Question::choice(instructions, order)?)
+        }
+        let fallback = (
+            self.fallback_label.as_str(),
+            self.fallback_description.as_str(),
+        );
+        let groups = options.len().div_ceil(self.group_size);
+        let mut first = Vec::with_capacity(groups);
+        let mut reversed = Vec::with_capacity(if self.verify_order { groups } else { 0 });
         for group in options.chunks(self.group_size) {
-            let mut order = group.to_vec();
-            order.push((&self.fallback_label, &self.fallback_description));
-            first.push(build(&order)?);
+            first.push(build(
+                instructions,
+                group.iter().copied().chain([fallback]),
+            )?);
             if self.verify_order {
                 // For a singleton the only other presentation swaps it with the fallback.
-                let count = if group.len() == 1 { 2 } else { group.len() };
-                order[..count].reverse();
-                reversed.push(build(&order)?);
+                reversed.push(if let [only] = group {
+                    build(instructions, [fallback, *only].into_iter())?
+                } else {
+                    build(instructions, group.iter().rev().copied().chain([fallback]))?
+                });
             }
         }
         Ok(PreparedChoice {
