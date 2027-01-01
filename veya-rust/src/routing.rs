@@ -42,16 +42,24 @@ fn call_time<'a>(mut words: impl Iterator<Item = &'a str>) -> bool {
     let Some(time) = words.next() else {
         return false;
     };
-    if one_of(time, &["noon", "midnight"]) {
-        return words.next().is_none();
-    }
-    let clock = time.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-    let period = if clock == time {
-        words.next()
+    let named = one_of(time, &["noon", "midnight"]);
+    let clock = time.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '.');
+    let day = |word: &str| one_of(word, &["today", "tomorrow"]);
+    let mut words = words.peekable();
+    let period = if named {
+        None
+    } else if clock == time {
+        words.next_if(|word| !day(word))
     } else {
         Some(&time[clock.len()..])
     };
-    if words.next().is_some() || period.is_some_and(|p| !one_of(p, &["am", "pm"])) {
+    if words.next().is_some_and(|word| !day(word)) || words.next().is_some() {
+        return false;
+    }
+    if named {
+        return true;
+    }
+    if period.is_some_and(|p| !one_of(p, &["am", "pm", "a.m", "p.m", "a.m.", "p.m."])) {
         return false;
     }
     let (hour, minutes) = clock.split_once(':').unwrap_or((clock, "00"));
@@ -697,6 +705,34 @@ mod tests {
             "Bytt",
         ] {
             assert!(!use_multilingual(state, "auto"), "{state}");
+        }
+    }
+
+    #[test]
+    fn english_call_times_allow_dotted_periods_and_one_day_only() {
+        for text in [
+            "Call Si at 3 p.m.",
+            "Call Si at 10:15 a.m.",
+            "Call Si at 10am today",
+            "Call Si at 12:15 tomorrow",
+            "Call Si at 3P.M. tomorrow",
+            "Call Si at noon today",
+        ] {
+            assert!(super::english_command(text), "{text}");
+            assert!(!use_multilingual(text, "auto"), "{text}");
+            assert!(use_multilingual(text, "nb"), "{text}");
+        }
+        for text in [
+            "Call Si at 13 p.m.",
+            "Call Si at 10:60 a.m.",
+            "Call Si at 10 p.",
+            "Call Si at tomorrow",
+            "Call Si at noon today tomorrow",
+            "Call Si at 3 p.m. tomorrow and reply",
+            "Call Si at 10am i morgen",
+            "Call Si at jeg kommer",
+        ] {
+            assert!(!super::english_command(text), "{text}");
         }
     }
 
