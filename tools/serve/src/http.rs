@@ -1,11 +1,11 @@
-use super::{Status, wire};
+use super::Status;
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
-use veya_worker_io::MAX_FRAME;
+use veya_worker_io::{MAX_FRAME, wire};
 
 const BAD: Status = (400, "invalid request");
 const FORBIDDEN: Status = (403, "local clients only");

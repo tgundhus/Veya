@@ -5,7 +5,6 @@ mod contract;
 mod http;
 #[cfg(test)]
 mod live;
-mod wire;
 
 use serde_json::{Value, json};
 use std::env;

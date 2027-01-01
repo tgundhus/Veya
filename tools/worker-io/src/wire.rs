@@ -1,4 +1,4 @@
-//! Reject duplicated fields, including nested question IDs and schema keys.
+//! Decode a local JSON frame without silently replacing repeated fields.
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::fmt;

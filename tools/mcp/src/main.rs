@@ -199,7 +199,7 @@ fn serve(mut input: impl BufRead, mut output: impl Write, mut local: Local) -> i
         if buf.pop() != Some(b'\n') {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid frame"));
         }
-        let reply = match serde_json::from_slice(&buf) {
+        let reply = match veya_worker_io::wire::parse(&buf) {
             Ok(req) => respond(&mut phase, req, &mut local),
             Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
         };

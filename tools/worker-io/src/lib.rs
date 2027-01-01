@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod mapping;
+pub mod wire;
 
 use serde_json::Value;
 use std::ffi::OsString;
@@ -29,7 +30,7 @@ fn read_frame(reader: &mut impl BufRead) -> io::Result<Value> {
     if bytes.pop() != Some(b'\n') {
         return Err(invalid_frame());
     }
-    serde_json::from_slice(&bytes).map_err(|_| invalid_frame())
+    wire::parse(&bytes).map_err(|_| invalid_frame())
 }
 
 // Some characters take six bytes on the wire. Bound the serialized frame as
@@ -271,6 +272,18 @@ mod tests {
         assert_eq!(read_frame(&mut data).unwrap()["a"], 2);
         assert!(read_frame(&mut data).is_err());
         assert!(read_frame(&mut &b"{}"[..]).is_err());
+    }
+
+    #[test]
+    fn ambiguous_worker_replies_are_not_correlated() {
+        for frame in [
+            r#"{"id":1,"\u0069d":2}"#,
+            r#"{"id":1,"fields":{"urgent":false,"urgent":true}}"#,
+        ] {
+            let line = format!("{frame}\n");
+            let err = read_frame(&mut line.as_bytes()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     #[test]

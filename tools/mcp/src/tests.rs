@@ -59,6 +59,39 @@ fn malformed_request_never_echoes_private_text() {
 }
 
 #[test]
+fn repeated_fields_cannot_advance_handshake_or_change_an_operation() {
+    let input = concat!(
+        r#"{"jsonrpc":"2.0","id":0,"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"veya_clear","name":"veya_status"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"veya_route","arguments":{"state":{"note":"private","\u006eote":"other"}}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":5,"method":"ping"}"#,
+        "\n"
+    );
+    let mut out = Vec::new();
+    serve(input.as_bytes(), &mut out, dummy()).unwrap();
+    let output = String::from_utf8(out).unwrap();
+    assert!(!output.contains("private"));
+    let frames: Vec<Value> = output
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 5);
+    for index in [0, 2, 3] {
+        assert_eq!(frames[index], error(&Value::Null, -32700, "Parse error"));
+    }
+    assert_eq!(frames[1]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(frames[4]["id"], 5);
+    assert_eq!(frames[4]["result"], json!({}));
+}
+
+#[test]
 fn route_batch_preserves_order_without_loading_weights() {
     let args = json!({"requests":[{"state":"I need support."},{"state":{"request":"Får jeg hjelp?"},"lang":"nb-NO"}]});
     let data = tools::run("veya_route_batch", args, true, false, &mut never).unwrap();
