@@ -130,10 +130,10 @@ impl Server {
                 Err(BUSY)
             };
         };
-        let request = contract::prepare(&route, body, self.multilingual)?;
+        let mut request = contract::prepare(&route, body, self.multilingual)?;
         let start = Instant::now();
         let reply = self
-            .forward(request.clone())
+            .forward(contract::for_worker(&route, &mut request))
             .map_err(|err| match err.kind() {
                 io::ErrorKind::InvalidInput => (413, "frame too large"),
                 io::ErrorKind::TimedOut => (504, "inference timeout"),

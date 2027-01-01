@@ -33,6 +33,16 @@ pub fn prepare(route: &str, mut body: Value, multilingual: bool) -> Result<Value
     Ok(body)
 }
 
+// Only the Jev projection uses the original questions and batch cardinality
+// after inference. Native replies pass through without retaining the input.
+pub fn for_worker(route: &str, request: &mut Value) -> Value {
+    if route.starts_with("/v1/") {
+        request.clone()
+    } else {
+        request.take()
+    }
+}
+
 pub fn output(
     route: &str,
     request: &Value,
@@ -154,6 +164,35 @@ fn concentration(probabilities: &Value, score: bool) -> Result<f64, Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_routes_transfer_the_payload_while_jev_keeps_projection_data() {
+        for route in [
+            "/predict",
+            "/predict/batch",
+            "/predict_long",
+            "/select",
+            "/decide",
+            "/clear",
+        ] {
+            let mut request = json!({"state":"synthetic input"});
+            let text = request["state"].as_str().unwrap().as_ptr();
+            let forwarded = for_worker(route, &mut request);
+            assert!(request.is_null());
+            assert_eq!(forwarded["state"].as_str().unwrap().as_ptr(), text);
+            let reply = json!({"model":"english","answers":{}});
+            assert_eq!(
+                output(route, &request, reply.clone(), false).unwrap(),
+                reply
+            );
+        }
+        for route in ["/v1/systemone", "/v1/systemone/batch"] {
+            let mut request = json!({"questions":[{"id":"urgent"}],"states":["one","two"]});
+            let forwarded = for_worker(route, &mut request);
+            assert_eq!(forwarded, request);
+            assert_eq!(request["states"].as_array().unwrap().len(), 2);
+        }
+    }
 
     #[test]
     fn reserved_fields_cannot_replace_operation() {
