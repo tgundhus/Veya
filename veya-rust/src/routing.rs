@@ -570,6 +570,28 @@ fn nordic(text: &str, segment: bool) -> bool {
             && !evidence.english_only
             && (evidence.words < 4 || evidence.english == 0);
     }
+    // Short all-caps words are usually acronyms. Keep a complete close
+    // command or question, but never infer one from an identifier or line
+    // inside a larger state.
+    if !segment && evidence.english == 0 && no_caps.is_some() && !text.contains(['\n', '\r']) {
+        let mut words = text
+            .trim_end()
+            .trim_end_matches(['.', '?', '!'])
+            .split_whitespace();
+        match (words.next(), words.next(), words.next()) {
+            (Some("LUKK"), Some(target), None) if target.chars().all(char::is_alphabetic) => {
+                return true;
+            }
+            (Some("HVA"), Some(verb), Some(subject))
+                if verb.eq_ignore_ascii_case("er")
+                    && one_of(subject, &["det", "den", "du"])
+                    && words.next().is_none() =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
     if !has_lower {
         return long_word && evidence.long_hit;
     }
@@ -791,6 +813,48 @@ mod tests {
             );
             assert!(!use_multilingual(decomposed, "en-US"));
             assert!(use_multilingual(decomposed, "nb-NO"));
+        }
+    }
+
+    #[test]
+    fn short_uppercase_close_commands_keep_their_target() {
+        for text in [
+            "LUKK APP",
+            "LUKK FANE!",
+            "LUKK X",
+            "LUKK TEAMS",
+            "LUKK Teams",
+            "LUKK DEN",
+            "LUKK app",
+        ] {
+            assert!(use_multilingual(text, "auto"), "{text}");
+            assert!(!use_multilingual(text, "en-US"), "{text}");
+        }
+        for text in [
+            "LUKK",
+            "LUKK_APP",
+            "LUKK(APP)",
+            "LUKK\nAPP",
+            "LUKK APP NOW",
+            "What does LUKK APP mean?",
+        ] {
+            assert!(!use_multilingual(text, "auto"), "{text}");
+        }
+    }
+
+    #[test]
+    fn short_uppercase_questions_still_need_a_complete_clause() {
+        for text in ["HVA ER DET?", "HVA er det", "HVA ER DU?"] {
+            assert!(use_multilingual(text, "auto"), "{text}");
+            assert!(!use_multilingual(text, "en"), "{text}");
+        }
+        for text in [
+            "HVA STATUS REPORT",
+            "HVA ER",
+            "HVA_ER_DET",
+            "HVA ER DET STATUS",
+        ] {
+            assert!(!use_multilingual(text, "auto"), "{text}");
         }
     }
 
