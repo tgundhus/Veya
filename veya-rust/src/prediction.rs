@@ -140,7 +140,16 @@ fn validate(result: &Prediction, questions: &QuestionSet) -> Result<(), Error> {
         return Err(Error::Truncated);
     }
     for (id, question) in questions.iter() {
-        if !result.get(id).is_some_and(|a| valid_answer(question, a)) {
+        let answer = result.get(id).ok_or(Error::InvalidOutput)?;
+        if !valid_answer(question, answer) {
+            return Err(Error::InvalidOutput);
+        }
+        // A cached or single-pass document cannot cite a previous scan.
+        if let Some(window) = answer.window()
+            && !result.scan_usage().is_some_and(|scan| {
+                scan.windows > 1 && window.count == scan.windows && window.index < scan.windows
+            })
+        {
             return Err(Error::InvalidOutput);
         }
     }
@@ -190,6 +199,21 @@ fn validate_gates(result: &Prediction, gate: Option<&MinConfidence>) -> Result<(
         }
     }
     Ok(())
+}
+
+fn checked_scan_count(rows: &[Prediction], questions: &QuestionSet) -> Result<usize, Error> {
+    if rows.is_empty() {
+        return Err(Error::InvalidOutput);
+    }
+    // The aggregate keeps the winning answers and combines any available
+    // usage. Missing diagnostics or stale gates on another row disappear.
+    if rows.len() > 1 {
+        for row in rows {
+            validate(row, questions)?;
+            validate_gates(row, None)?;
+        }
+    }
+    Ok(rows.len())
 }
 
 fn project(
@@ -346,18 +370,22 @@ impl Engine {
             let mut checked = options.clone();
             checked.hooks = checked.hooks.on_predict_end(move |ctx| {
                 if ctx.error.is_none() {
-                    let _ = observed.set(ctx.results.as_ref().map_or(0, Vec::len));
+                    let results = ctx.results.as_deref().unwrap_or_default();
+                    let _ = observed.set(checked_scan_count(results, &ctx.questions));
                 }
                 Ok(())
             });
             let output = self.0.predict_long(state, questions, &checked);
-            if rows.get() == Some(&0) {
-                return Err(Error::InvalidOutput);
-            }
+            let count = match rows.get() {
+                Some(Ok(count)) => *count,
+                Some(Err(Error::Truncated)) => return Err(Error::Truncated),
+                Some(Err(_)) => return Err(Error::InvalidOutput),
+                None => 0,
+            };
             let result = output?;
             // A cached document has one answer and zero scanned windows.
             let scan = result.scan_usage().ok_or(Error::InvalidOutput)?;
-            if rows.get().copied() != Some(scan.windows.max(1)) {
+            if count != scan.windows.max(1) {
                 return Err(Error::InvalidOutput);
             }
             result

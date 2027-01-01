@@ -276,6 +276,65 @@ fn real_english_export() -> Result<(), Error> {
     let scan = engine.predict_long(long, &single, &LongOptions::new().batch_size(1))?;
     assert!(scan.scan_usage().unwrap().windows > 1);
     assert!(scan["topic"].window().is_some());
+
+    // A cached document cannot attribute its result to a window from a
+    // previous scan. This call read no windows at all.
+    let replay = CallHooks::new().on_predict_start(move |ctx| ctx.skip(vec![scan.clone()]));
+    let cached = engine.predict_long("billing", &single, &LongOptions::new().hooks(replay));
+
+    // Drop just one row's diagnostics. The final aggregate still has usage
+    // from other windows and cannot prove that every row was checked.
+    let incomplete = CallHooks::new().on_predict_end(|ctx| {
+        let rows = ctx.results.as_mut().unwrap();
+        assert!(rows.len() > 1);
+        rows[0] = veya_core::Prediction::new(
+            "replacement",
+            vec!["topic".into()],
+            [("topic".to_owned(), rows[0]["topic"].clone())].into(),
+            laya::Usage::default(),
+        );
+        Ok(())
+    });
+    let partial = engine.predict_long(
+        "billing ".repeat(70),
+        &single,
+        &LongOptions::new().window(32).stride(16).hooks(incomplete),
+    );
+    assert!(matches!(cached, Err(Error::InvalidOutput)), "stale window");
+    assert!(
+        matches!(partial, Err(Error::InvalidOutput)),
+        "missing row usage"
+    );
+
+    let ungated = engine.predict("billing", &single)?;
+    let gated = engine.predict_with_options(
+        "billing",
+        &single,
+        &PredictOptions::new().min_confidence(MinConfidence::scalar(1.0)?),
+    )?;
+    for stale in [false, true] {
+        let first = ungated.clone();
+        let last = gated.clone();
+        let hook = CallHooks::new().on_predict_end(move |ctx| {
+            let rows = ctx.results.as_mut().unwrap();
+            assert!(rows.len() > 1);
+            rows.fill(first.clone());
+            if stale {
+                *rows.last_mut().unwrap() = last.clone();
+            }
+            Ok(())
+        });
+        let result = engine.predict_long(
+            "billing ".repeat(70),
+            &single,
+            &LongOptions::new().window(32).stride(16).hooks(hook),
+        );
+        if stale {
+            assert!(matches!(result, Err(Error::InvalidOutput)));
+        } else {
+            assert!(result?.scan_usage().unwrap().windows > 1);
+        }
+    }
     Ok(())
 }
 
