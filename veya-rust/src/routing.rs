@@ -1,6 +1,7 @@
 //! Select a local checkpoint without loading either model.
 
 use laya::LanguageDetection;
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
 /// Explicit language tags win. Only an absent tag or `auto` needs a text scan.
 pub fn use_multilingual(state: &str, language: &str) -> bool {
@@ -11,9 +12,22 @@ pub fn use_multilingual(state: &str, language: &str) -> bool {
     }
 
     // Bound the allocation made by Laya's bytes API to the same 4,000-character sample.
-    let sample = match state.char_indices().nth(4000) {
-        Some((end, _)) => &state[..end],
-        None => state,
+    let sample = if state.len() > 4000 {
+        state
+            .char_indices()
+            .nth(4000)
+            .map_or(state, |(end, _)| &state[..end])
+    } else {
+        state
+    };
+    // Normalize only the detection sample. The model and caller keep the
+    // original state, including any spelling used for an identifier.
+    let normalized;
+    let sample = if sample.is_ascii() || is_nfc_quick(sample.chars()) == IsNormalized::Yes {
+        sample
+    } else {
+        normalized = sample.nfc().collect::<String>();
+        &normalized
     };
     let analysis = LanguageDetection::analyse_bytes(sample.as_bytes());
     if !analysis.is_english {
@@ -78,15 +92,16 @@ const STRONG_NORDIC: &[&str] = &[
     "jeg", "ikke", "hvorfor", "hvordan", "hvem", "dette", "skriv", "skrive",
 ];
 
+fn name(word: &str) -> bool {
+    word.starts_with(char::is_alphabetic)
+        && word
+            .chars()
+            .all(|c| c.is_alphabetic() || matches!(c, '-' | '\'' | '’'))
+}
+
 // Names and a destination can account for all the diacritics in an otherwise
 // English request. Only consume a complete short name, never a message body.
 fn recipient<'a>(mut words: impl Iterator<Item = &'a str>) -> bool {
-    let name = |word: &str| {
-        word.starts_with(char::is_alphabetic)
-            && word
-                .chars()
-                .all(|c| c.is_alphabetic() || matches!(c, '-' | '\'' | '’'))
-    };
     if !words.next().is_some_and(name) {
         return false;
     }
@@ -122,7 +137,7 @@ fn english_command(text: &str) -> bool {
         .trim_end_matches(['.', '?', '!'])
         .split_whitespace()
         .peekable();
-    let _ = words.next_if(|w| w.eq_ignore_ascii_case("please"));
+    words.next_if(|w| w.trim_end_matches(',').eq_ignore_ascii_case("please"));
     let Some(verb) = words.next() else {
         return false;
     };
@@ -325,6 +340,10 @@ impl Evidence {
 // on their own. Look for a compatible pair at the start of the utterance.
 fn nordic_prefix(text: &str) -> bool {
     let mut words = text.split_whitespace().peekable();
+    words.next_if(|word| {
+        word.trim_end_matches([',', '!'])
+            .eq_ignore_ascii_case("hei")
+    });
     words.next_if(|word| word.trim_end_matches(',').eq_ignore_ascii_case("vennligst"));
     let (Some(verb), Some(next)) = (words.next(), words.next()) else {
         return false;
@@ -346,6 +365,21 @@ fn nordic_prefix(text: &str) -> bool {
     }
     if verb.eq_ignore_ascii_case("svar") && one_of(next, &["alle", "på", "meg"]) {
         return true;
+    }
+    if verb.eq_ignore_ascii_case("svar") && next.eq_ignore_ascii_case("i") {
+        return words.next().is_some();
+    }
+    if verb.eq_ignore_ascii_case("send") {
+        let message = |word: &str| one_of(word, &["epost", "e-post", "melding", "beskjed"]);
+        if next.eq_ignore_ascii_case("en") {
+            return words.next().is_some_and(|w| {
+                let noun = w.trim_end_matches(['.', '?', '!']);
+                message(noun) || noun.eq_ignore_ascii_case("sms")
+            });
+        }
+        if message(next) {
+            return words.next().is_none_or(|w| w.eq_ignore_ascii_case("til"));
+        }
     }
     if one_of(verb, &["send", "svar", "ring"]) {
         // Keep "Send Til a message" and "Ring Meg" in English.
@@ -394,7 +428,25 @@ fn nordic_prefix(text: &str) -> bool {
         return one_of(next, &["app", "versjon", "fil", "mappe", "side"]);
     }
     if verb.eq_ignore_ascii_case("zoom") {
-        return one_of(next, &["inn", "ut"]);
+        if next.eq_ignore_ascii_case("litt") {
+            return words
+                .next()
+                .is_some_and(|w| one_of(w.trim_end_matches(['.', '?', '!']), &["inn", "ut"]));
+        }
+        // Preserve the original lowercase commands. With capitalized
+        // “Inn”, require a direction alone or a Norwegian continuation.
+        return next == "inn"
+            || next.eq_ignore_ascii_case("ut")
+            || next.eq_ignore_ascii_case("inn")
+                && words.next().is_none_or(|w| {
+                    one_of(
+                        w.trim_end_matches(['.', '?', '!']),
+                        &[
+                            "litt", "på", "PÅ", "og", "til", "en", "et", "ett", "to", "tre", "mer",
+                            "for",
+                        ],
+                    ) || w.starts_with(|c: char| c.is_ascii_digit())
+                });
     }
     let pronouns = ["vi", "du", "dere", "han", "hun", "jeg"];
     let verbs = ["kan", "vil", "har", "er", "skal", "kommer", "skulle"];
@@ -418,21 +470,30 @@ fn nordic_prefix(text: &str) -> bool {
     ) {
         return (lookup || one_of(verb, &["opprett", "lag", "start"])) && words.next().is_some();
     }
-    if verb.eq_ignore_ascii_case("finn")
-        && next.starts_with(char::is_uppercase)
-        && words
-            .next()
-            .is_some_and(|word| word.eq_ignore_ascii_case("i"))
-        && words.next().is_some()
-    {
-        return true;
+    if verb.eq_ignore_ascii_case("finn") && name(next) {
+        // Accept up to three name parts, including lowercase transcripts.
+        // In “Finn Jones I tried again”, I starts an English sentence.
+        for word in words.by_ref().take(3) {
+            if word == "i" {
+                return words.next().is_some();
+            }
+            if word == "I" {
+                return words
+                    .next()
+                    .is_some_and(|w| w.starts_with(char::is_uppercase))
+                    && words.next().is_none();
+            }
+            if !name(word) {
+                break;
+            }
+        }
     }
     lookup
         && one_of(
             next,
             &[
                 "ny", "nye", "siste", "min", "mine", "post", "posten", "epost", "eposten",
-                "e-post", "e-posten", "melding", "alle",
+                "e-post", "e-posten", "melding", "alle", "kalender",
             ],
         )
 }
@@ -624,6 +685,112 @@ mod tests {
             "Show me what Élodie sent yesterday.",
         ] {
             assert!(!use_multilingual(text, "auto"), "{text}");
+        }
+    }
+
+    #[test]
+    fn locations_follow_one_name_not_an_english_sentence() {
+        for text in [
+            "Finn Lars Christian i Teams",
+            "finn kari i teams",
+            "Finn Anne-Lise Strand i Slack",
+            "Finn Kari I Teams",
+            "FINN KARI I CHATTEN",
+            "Finn Kari i chatten",
+        ] {
+            assert!(use_multilingual(text, "auto"), "{text}");
+            assert!(!use_multilingual(text, "en"), "{text}");
+        }
+        for text in [
+            "Finn Jones I tried again",
+            "Finn Hansen I need help",
+            "Finn Hudson I remember",
+            "FINN JONES I TRIED AGAIN",
+            "Finn Lars Christian",
+            "Finn Hansen in Teams",
+        ] {
+            assert!(!use_multilingual(text, "auto"), "{text}");
+        }
+    }
+
+    #[test]
+    fn zoom_directions_do_not_turn_a_hotel_name_into_a_command() {
+        for text in ["Zoom Inn hotel", "Zoom Inn is open", "ZOOM INN HOTEL"] {
+            assert!(!use_multilingual(text, "auto"), "{text}");
+        }
+        for text in [
+            "Zoom inn!",
+            "ZOOM UT",
+            "Zoom inn litt",
+            "Zoom inn to hakk",
+            "Zoom inn et hakk",
+            "Zoom inn for meg",
+            "ZOOM INN ET HAKK",
+            "Zoom litt ut",
+            "Zoom inn på bildet",
+            "Zoom inn og vis mer",
+        ] {
+            assert!(use_multilingual(text, "auto"), "{text}");
+        }
+    }
+
+    #[test]
+    fn short_norwegian_mail_and_calendar_requests_need_no_app_name() {
+        for text in [
+            "Send en e-post",
+            "Send epost til Kari",
+            "Send en melding",
+            "Send melding",
+            "Send en SMS",
+            "Svar i Teams",
+            "Vis kalender",
+            "Vis min kalender",
+        ] {
+            assert!(use_multilingual(text, "auto"), "{text}");
+            assert!(!use_multilingual(text, "en"), "{text}");
+        }
+        for text in [
+            "Send an email",
+            "Send SMS",
+            "Send En a note",
+            "Send Til a message",
+            "Vis",
+        ] {
+            assert!(!use_multilingual(text, "auto"), "{text}");
+        }
+    }
+
+    #[test]
+    fn polite_punctuation_keeps_a_complete_commands_language() {
+        for text in ["Please, call Bjørn", "Please, contact Åse."] {
+            assert!(!use_multilingual(text, "auto"), "{text}");
+        }
+        for text in [
+            "Hei, zoom inn",
+            "Hei, les opp teksten",
+            "Hei, vis meg bilder",
+            "Hei, vennligst les opp brevet",
+            "Please, call Bjørn og Åse",
+        ] {
+            assert!(use_multilingual(text, "auto"), "{text}");
+        }
+        assert!(!use_multilingual("Hei, what does zoom inn mean?", "auto"));
+    }
+
+    #[test]
+    fn canonically_equivalent_commands_use_the_same_checkpoint() {
+        for (composed, decomposed) in [
+            ("Åpne Teams", "A\u{30a}pne Teams"),
+            ("Gå til Mail", "Ga\u{30a} til Mail"),
+            ("Call Åse", "Call A\u{30a}se"),
+        ] {
+            assert_eq!(
+                use_multilingual(decomposed, "auto"),
+                use_multilingual(composed, "auto"),
+                "{composed}"
+            );
+            assert!(!use_multilingual(decomposed, "en-US"));
+            assert!(use_multilingual(decomposed, "nb-NO"));
         }
     }
 
