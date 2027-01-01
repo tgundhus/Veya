@@ -59,30 +59,49 @@ fn encode(request: &Value) -> io::Result<Vec<u8>> {
     Ok(frame.0)
 }
 
+#[derive(Clone, Copy)]
+struct Budget {
+    start: Instant,
+    timeout: Duration,
+}
+
+impl Budget {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            start: Instant::now(),
+            timeout,
+        }
+    }
+
+    fn remaining(self, shutdown: Option<&AtomicBool>) -> io::Result<Duration> {
+        if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let left = self.timeout.saturating_sub(self.start.elapsed());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(left)
+    }
+}
+
 fn wait_for_reply(
     inbox: &Receiver<Value>,
-    timeout: Duration,
+    budget: Budget,
     shutdown: Option<&AtomicBool>,
 ) -> io::Result<Value> {
-    let start = Instant::now();
     loop {
-        if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "stopping worker",
-            ));
-        }
-        let left = timeout.saturating_sub(start.elapsed());
-        if left.is_zero() {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "worker timed out"));
-        }
+        let left = budget.remaining(shutdown)?;
         let wait = if shutdown.is_some() {
             left.min(Duration::from_millis(100))
         } else {
             left
         };
         match inbox.recv_timeout(wait) {
-            Ok(reply) => return Ok(reply),
+            Ok(reply) => {
+                budget.remaining(shutdown)?;
+                return Ok(reply);
+            }
             Err(RecvTimeoutError::Disconnected) => return Err(invalid_frame()),
             Err(RecvTimeoutError::Timeout) => (),
         }
@@ -147,12 +166,8 @@ impl Worker {
         timeout: Duration,
         shutdown: Option<Arc<AtomicBool>>,
     ) -> io::Result<Self> {
-        if shutdown
-            .as_deref()
-            .is_some_and(|s| s.load(Ordering::Acquire))
-        {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
+        let budget = Budget::new(timeout);
+        budget.remaining(shutdown.as_deref())?;
         if !exe.is_absolute() || !exe.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -171,6 +186,7 @@ impl Worker {
         }
         let (tx, rx) = mpsc::sync_channel(1);
         let (reply, inbox) = mpsc::sync_channel(1);
+        budget.remaining(shutdown.as_deref())?;
         let child = Command::new(exe)
             .args(args)
             .env_remove("VEYA_API_KEY")
@@ -190,7 +206,7 @@ impl Worker {
         std::thread::Builder::new()
             .name("veya-worker-io".into())
             .spawn(move || pump(input, output, rx, reply))?;
-        let ready = worker.receive(timeout)?;
+        let ready = worker.receive(budget)?;
         if ready["version"] != 1 || ready["ready"] != true {
             return Err(invalid_frame());
         }
@@ -204,8 +220,8 @@ impl Worker {
         }
     }
 
-    fn receive(&mut self, timeout: Duration) -> io::Result<Value> {
-        wait_for_reply(&self.responses, timeout, self.shutdown.as_deref())
+    fn receive(&mut self, budget: Budget) -> io::Result<Value> {
+        wait_for_reply(&self.responses, budget, self.shutdown.as_deref())
             .inspect_err(|_| self.stop())
     }
 
@@ -218,24 +234,20 @@ impl Worker {
     }
 
     pub fn call_timeout(&mut self, mut request: Value, timeout: Duration) -> io::Result<Value> {
-        if timeout.is_zero() {
-            self.stop();
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        if self
-            .shutdown
-            .as_deref()
-            .is_some_and(|s| s.load(Ordering::Acquire))
-        {
-            self.stop();
-            return Err(io::ErrorKind::Interrupted.into());
-        }
+        let budget = Budget::new(timeout);
+        budget
+            .remaining(self.shutdown.as_deref())
+            .inspect_err(|_| self.stop())?;
         let id = self.next_id;
         let object = request.as_object_mut().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "expected worker request")
         })?;
         object.insert("id".into(), Value::from(id));
         let bytes = encode(&request)?;
+        // Encoding and queueing share the caller's budget with inference.
+        budget
+            .remaining(self.shutdown.as_deref())
+            .inspect_err(|_| self.stop())?;
         if !self
             .requests
             .as_ref()
@@ -247,7 +259,7 @@ impl Worker {
                 "worker unavailable",
             ));
         }
-        let mut response = self.receive(timeout)?;
+        let mut response = self.receive(budget)?;
         if response["id"].as_u64() != Some(id) {
             self.stop();
             return Err(invalid_frame());
@@ -315,9 +327,30 @@ mod tests {
     fn pending_reply_can_be_interrupted_without_waiting_for_timeout() {
         let (_tx, rx) = mpsc::sync_channel(1);
         let stop = AtomicBool::new(true);
-        let err = wait_for_reply(&rx, TIMEOUT, Some(&stop)).unwrap_err();
+        let err = wait_for_reply(&rx, Budget::new(TIMEOUT), Some(&stop)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
-        let err = wait_for_reply(&rx, Duration::ZERO, None).unwrap_err();
+        let err = wait_for_reply(&rx, Budget::new(Duration::ZERO), None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn startup_and_encoding_do_not_reset_the_reply_deadline() {
+        let result = Worker::spawn_interruptible(
+            Path::new("not-a-process"),
+            &[],
+            Duration::ZERO,
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(Value::from(42)).unwrap();
+        let spent = Budget {
+            start: Instant::now() - Duration::from_secs(2),
+            timeout: Duration::from_secs(1),
+        };
+        let err = wait_for_reply(&rx, spent, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(rx.try_recv().unwrap(), 42);
     }
 }

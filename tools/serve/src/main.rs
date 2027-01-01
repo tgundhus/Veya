@@ -164,7 +164,7 @@ impl Server {
             *worker = Worker::spawn_interruptible(
                 &self.executable,
                 &self.arguments,
-                INFERENCE_LIMIT,
+                INFERENCE_LIMIT.saturating_sub(started.elapsed()),
                 self.shutdown.clone(),
             )
             .map_err(|error| match error.kind() {
