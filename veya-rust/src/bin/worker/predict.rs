@@ -296,9 +296,10 @@ pub(super) fn run(session: &Session, frame: Frame) -> Result<Value, &'static str
         questions,
         job,
     } = prepare(frame)?;
+    let models = session.models()?;
     let mut response = match job {
         Job::Single(state, options) => {
-            let (model, engine) = session.model(&state, &language);
+            let (model, engine) = models.model(&state, &language);
             let result = engine
                 .predict_with_options(state, &questions, &options)
                 .map_err(error_code)?;
@@ -308,15 +309,15 @@ pub(super) fn run(session: &Session, frame: Frame) -> Result<Value, &'static str
             let mut rows = vec![Value::Null; states.len()];
             let (mut english, mut multilingual) = (Vec::new(), Vec::new());
             for (index, state) in states.into_iter().enumerate() {
-                let group = match session.model(&state, &language).0 {
+                let group = match models.model(&state, &language).0 {
                     "english" => &mut english,
                     _ => &mut multilingual,
                 };
                 group.push((index, Value::String(state)));
             }
             for (model, engine, group) in [
-                ("english", Some(&session.english), english),
-                ("multilingual", session.multilingual.as_ref(), multilingual),
+                ("english", Some(&models.english), english),
+                ("multilingual", models.multilingual.as_ref(), multilingual),
             ] {
                 if group.is_empty() {
                     continue;
@@ -333,7 +334,7 @@ pub(super) fn run(session: &Session, frame: Frame) -> Result<Value, &'static str
             Value::Object(Map::from_iter([("rows".into(), Value::Array(rows))]))
         }
         Job::Long(state, options) => {
-            let (model, engine) = session.model(&state, &language);
+            let (model, engine) = models.model(&state, &language);
             let result = engine
                 .predict_long(state, &questions, &options)
                 .map_err(|error| {

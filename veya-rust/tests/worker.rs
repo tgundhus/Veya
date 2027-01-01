@@ -6,6 +6,75 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+#[test]
+fn one_shot_reports_bad_requests_before_trying_to_load_a_model() {
+    let missing = std::env::current_exe().unwrap().join("missing");
+    let invoke = |op: &str, request: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_veya-worker"))
+            .args([op, "--model"])
+            .arg(&missing)
+            .arg("--runtime")
+            .arg(&missing)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(request.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    for (op, request, id) in [
+        (
+            "select",
+            r#"{"state":"x","state":"y","instructions":"?","options":[["a","A"]]}"#,
+            1,
+        ),
+        (
+            "select",
+            r#"{"state":"x","instructions":"?","options":[["other","A"]]}"#,
+            1,
+        ),
+        ("predict", r#"{"id":17,"state":"x","questions":[]}"#, 17),
+        (
+            "predict",
+            r#"{"state":"x","unknown":42,"questions":[{"type":"noul","id":"a","instructions":"?"}]}"#,
+            1,
+        ),
+        (
+            "predict-batch",
+            r#"{"states":[],"questions":[{"type":"noul","id":"a","instructions":"?"}]}"#,
+            1,
+        ),
+        (
+            "predict-long",
+            r#"{"state":"x","window":1,"questions":[{"type":"noul","id":"a","instructions":"?"}]}"#,
+            1,
+        ),
+        (
+            "decide",
+            r#"{"state":"x","schema":{"type":"object","properties":{"field":{"type":"string"}}}}"#,
+            1,
+        ),
+    ] {
+        let output = invoke(op, request);
+        assert_eq!(output.status.code(), Some(2), "{request}");
+        assert!(output.stderr.is_empty());
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply, json!({"id":id,"error":"invalid_request"}));
+    }
+    let valid = invoke(
+        "select",
+        r#"{"state":"x","instructions":"?","options":[["a","A"]]}"#,
+    );
+    assert_eq!(valid.status.code(), Some(3));
+    assert!(valid.stdout.is_empty());
+}
+
 fn check_predictions(exchange: &mut impl FnMut(&Value) -> Value) {
     let case: Value = serde_json::from_str(include_str!("fixtures/noul.json")).unwrap();
     let mut request =

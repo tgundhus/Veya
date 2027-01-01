@@ -162,8 +162,9 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> ExitCode {
         }
         Err(_) => return fail(4, "unable to read input."),
     };
-    let Ok(mut session) = Session::start(settings) else {
+    let reply = Session::new(settings).handle(&line);
+    if reply["error"] == "model_setup_failed" {
         return fail(3, "unable to load the local model or runtime.");
-    };
-    output(&mut io::stdout().lock(), &session.handle(&line))
+    }
+    output(&mut io::stdout().lock(), &reply)
 }

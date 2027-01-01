@@ -1,5 +1,6 @@
 //! One local session per parent. No server, shared state between clients or file logs.
 #![forbid(unsafe_code)]
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Write};
@@ -336,23 +337,21 @@ fn open_models<T: Send>(
     })
 }
 
-struct Session {
+struct Models {
     english: Engine,
     multilingual: Option<Engine>,
-    cache: Cache,
 }
 
-impl Session {
-    fn start(s: Settings) -> Result<Self, veya_core::Error> {
+impl Models {
+    fn open(s: &Settings) -> Result<Self, Error> {
         if !s.model.is_dir() || s.multilingual.as_ref().is_some_and(|path| !path.is_dir()) {
             return Err(Error::ModelDirectory);
         }
         let runtime = Runtime::new(&s.runtime, s.threads)?;
-        let (english, multilingual) = open_models(&s, |path| runtime.open(path))?;
+        let (english, multilingual) = open_models(s, |path| runtime.open(path))?;
         Ok(Self {
             english,
             multilingual,
-            cache: Cache::default(),
         })
     }
 
@@ -361,6 +360,31 @@ impl Session {
             Some(m) if use_multilingual(state, language) => ("multilingual", m),
             _ => ("english", &self.english),
         }
+    }
+}
+
+struct Session {
+    settings: Settings,
+    models: OnceCell<Result<Models, Error>>,
+    cache: Cache,
+}
+
+impl Session {
+    fn new(settings: Settings) -> Self {
+        Self {
+            settings,
+            models: OnceCell::new(),
+            cache: Cache::default(),
+        }
+    }
+
+    // Pipe mode loads before the ready frame. A one-shot request reaches this
+    // point only after the same decoding and preparation as a pipe request.
+    fn models(&self) -> Result<&Models, &'static str> {
+        self.models
+            .get_or_init(|| Models::open(&self.settings))
+            .as_ref()
+            .map_err(|_| "model_setup_failed")
     }
 
     // Typed results can contain arbitrary caller labels. They are never cached.
@@ -383,7 +407,12 @@ impl Session {
             options = options
                 .min_confidence(MinConfidence::scalar(value).map_err(|_| "invalid_request")?);
         }
-        let (model, engine) = self.model(&request.state, &request.language);
+        // The engine validates schema semantics internally. For a cold CLI
+        // call, use the same projector before paying for runtime startup.
+        if self.models.get().is_none() {
+            laya::questions_from_json_schema(&request.schema).map_err(|_| "invalid_request")?;
+        }
+        let (model, engine) = self.models()?.model(&request.state, &request.language);
         let fields = engine
             .decide_with_options(request.state, &request.schema, &options)
             .map_err(error_code)?;
@@ -439,7 +468,7 @@ impl Session {
         let prepared = policy
             .prepare(&request.instructions, &options)
             .map_err(|_| INVALID)?;
-        let (model, engine) = self.model(&request.state, &request.language);
+        let (model, engine) = self.models()?.model(&request.state, &request.language);
         let result = engine
             .select_limited(request.state, &prepared, limit)
             .map_err(|_| "inference_failed")?;
@@ -551,9 +580,10 @@ fn main() -> ExitCode {
             Err(_) => ExitCode::FAILURE,
         };
     }
-    let Ok(session) = Session::start(settings) else {
+    let session = Session::new(settings);
+    if session.models().is_err() {
         return ExitCode::from(3);
-    };
+    }
     if serve(session).is_err() {
         return ExitCode::from(4);
     }
