@@ -92,6 +92,24 @@ fn repeated_fields_cannot_advance_handshake_or_change_an_operation() {
 }
 
 #[test]
+fn tool_output_moves_structured_data_and_limits_encoded_text() {
+    let data = json!({"text":"hei \"Åse\"\n","decision":[false,null]});
+    let original = data["text"].as_str().unwrap().as_ptr();
+    let result = tool_response(Ok(data));
+    let structured = &result["structuredContent"];
+    assert_eq!(structured["text"].as_str().unwrap().as_ptr(), original);
+    assert_eq!(result["content"][0]["text"], structured.to_string());
+    assert_eq!(result["isError"], false);
+    let exact = Value::String("a".repeat(MAX_RESULT - 2));
+    assert_eq!(tool_response(Ok(exact))["isError"], false);
+    let large = Value::String("\n".repeat(MAX_RESULT / 2));
+    let error = tool_response(Ok(large));
+    assert_eq!(error["content"][0]["text"], "response_too_large");
+    assert_eq!(error["isError"], true);
+    assert!(error.get("structuredContent").is_none());
+}
+
+#[test]
 fn route_batch_preserves_order_without_loading_weights() {
     let args = json!({"requests":[{"state":"I need support."},{"state":{"request":"Får jeg hjelp?"},"lang":"nb-NO"}]});
     let data = tools::run("veya_route_batch", args, true, false, &mut never).unwrap();
