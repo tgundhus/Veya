@@ -218,6 +218,26 @@ fn invalid_rounds_never_advance() {
 }
 
 #[test]
+fn unicode_renderings_are_checked_before_cutoff_without_rewriting_labels() {
+    let options = [("Ås", ""), ("other", ""), ("A\u{30a}s", "")];
+    for k in [1, options.len()] {
+        assert!(matches!(
+            shortlist_choice("Ås", "", &options, k),
+            Err(Error::InvalidChoice(_))
+        ));
+    }
+    assert!(matches!(
+        tournament(&options, 2, |_| panic!("ambiguous input reached the model")),
+        Err(Error::InvalidChoice(_))
+    ));
+    let pair = [("As", ""), ("A\u{30a}s", "")];
+    assert_eq!(
+        shortlist_choice("Ås", "", &pair, 1).unwrap().labels,
+        ["A\u{30a}s"]
+    );
+}
+
+#[test]
 fn equivalent_renderings_cannot_be_resolved_by_elimination() {
     let options = [("inbox", "work"), ("personal", ""), ("inbox: work", "")];
     assert!(matches!(
@@ -258,8 +278,9 @@ fn native_reductions_reject_ambiguous_options_before_narrowing() -> Result<(), E
         2.try_into().unwrap(),
     )?;
     for (label, description) in [
-        ("inbox: work", json!(null)),
-        ("inbox: work", json!("")),
+        ("Ås: work", json!(null)),
+        ("Ås: work", json!("")),
+        ("A\u{30a}s", json!("work")),
         (" ", json!("company")),
     ] {
         let questions = QuestionSet::new().with(
@@ -267,7 +288,7 @@ fn native_reductions_reject_ambiguous_options_before_narrowing() -> Result<(), E
             Question::choice(
                 "Which mailbox?",
                 [
-                    ("inbox", json!("work")),
+                    ("Ås", json!("work")),
                     ("personal", json!(null)),
                     (label, description),
                 ],

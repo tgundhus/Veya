@@ -39,6 +39,11 @@ fn one_shot_reports_bad_requests_before_trying_to_load_a_model() {
             r#"{"state":"x","instructions":"?","options":[["other","A"]]}"#,
             1,
         ),
+        (
+            "select",
+            r#"{"id":23,"state":"Ås","instructions":"?","options":[["Ås",""],["A\u030as",""]]}"#,
+            23,
+        ),
         ("predict", r#"{"id":17,"state":"x","questions":[]}"#, 17),
         (
             "predict",

@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use laya::{Answer, LayaConfig, LayaError, LayaResult, Question, QuestionSet};
 use serde::Serialize;
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
 use crate::prediction::{abstains, checked_choice, probability, truncated};
 use crate::{Error, InputLimit};
@@ -69,6 +70,32 @@ pub struct PreparedChoice {
     reversed: Vec<QuestionSet>,
 }
 
+fn needs_normalization(text: &str) -> bool {
+    !text.is_ascii() && is_nfc_quick(text.chars()) != IsNormalized::Yes
+}
+
+// Distinct NFC labels cannot render alike unless a label includes the
+// separator. Do not render or copy the common case of simple identifiers.
+pub(crate) fn needs_render_check(label: &str) -> bool {
+    label.contains(": ") || needs_normalization(label)
+}
+
+pub(crate) fn check_option_texts(texts: impl IntoIterator<Item = String>) -> Result<(), Error> {
+    let texts = texts.into_iter();
+    let mut seen = HashSet::with_capacity(texts.size_hint().0);
+    for text in texts {
+        let key = if needs_normalization(&text) {
+            text.nfc().collect()
+        } else {
+            text
+        };
+        if !seen.insert(key) {
+            return Err(Error::InvalidChoice("option texts must be distinct"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_catalog(
     options: &[(&str, &str)],
     fallback: Option<(&str, &str)>,
@@ -78,30 +105,26 @@ pub(crate) fn check_catalog(
     }
     let candidates = options.iter().copied().chain(fallback);
     let mut labels = HashSet::with_capacity(options.len() + usize::from(fallback.is_some()));
-    let mut contains_separator = false;
+    let mut check_text = false;
     for (label, _) in candidates.clone() {
         if label.trim().is_empty() || !labels.insert(label) {
             return Err(Error::InvalidChoice(
                 "labels must be nonblank, unique and distinct from the fallback",
             ));
         }
-        contains_separator |= label.contains(": ");
+        check_text = check_text || needs_render_check(label);
     }
     // Laya renders a described option as "label: description". Different labels
     // can render identically across groups where per-question checks cannot see
     // the collision. Simple labels are unambiguous and need no string copies.
-    if contains_separator {
-        let mut rendered = HashSet::with_capacity(labels.len());
-        for (label, description) in candidates {
-            let text = if description.is_empty() {
+    if check_text {
+        check_option_texts(candidates.map(|(label, description)| {
+            if description.is_empty() {
                 label.to_owned()
             } else {
                 format!("{label}: {description}")
-            };
-            if !rendered.insert(text) {
-                return Err(Error::InvalidChoice("option texts must be distinct"));
             }
-        }
+        }))?;
     }
     Ok(())
 }

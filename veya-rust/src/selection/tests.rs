@@ -209,6 +209,30 @@ fn grouping_preserves_borrowed_order_and_moves_only_singleton_fallbacks() {
 }
 
 #[test]
+fn canonical_text_collisions_include_the_fallback_across_groups() {
+    let policy = ChoicePolicy {
+        group_size: 1,
+        fallback_label: "annen".into(),
+        fallback_description: "Ås".into(),
+        ..Default::default()
+    };
+    for catalog in [
+        vec![("Ås", ""), ("A\u{30a}s", "")],
+        vec![("owner", "Ås"), ("owner: A\u{30a}s", "")],
+        vec![("annen: A\u{30a}s", "")],
+    ] {
+        assert!(matches!(
+            policy.prepare("?", &catalog),
+            Err(Error::InvalidChoice(_))
+        ));
+    }
+    let p = policy
+        .prepare("?", &[("Ås", "west"), ("A\u{30a}s", "east")])
+        .unwrap();
+    assert_eq!(labels(&p.first[0]), ["A\u{30a}s", "annen"]);
+}
+
+#[test]
 fn rendered_collisions_are_rejected_before_grouping() {
     let policy = ChoicePolicy {
         group_size: 1,

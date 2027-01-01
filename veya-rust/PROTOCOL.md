@@ -31,6 +31,8 @@ This operation also requires `instructions` (string) and `options`
 (1 to 90 distinct string label and description pairs).
 The remaining fields default to the example values. The reserved fallback label is
 `other`. Labels must be nonblank, control-free and at most 512 UTF-8 bytes.
+Rendered options, including the fallback, must remain distinct after Unicode
+NFC normalization. Successful replies preserve the original label exactly.
 Input limit `head` or `model` also rejects input token counts at or above the
 corresponding checkpoint limit.
 Cache is opt-in per request. Clients must clear memory on privacy or session changes.

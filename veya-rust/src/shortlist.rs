@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::Value;
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
-use crate::selection::check_catalog;
+use crate::selection::{check_catalog, check_option_texts, needs_render_check};
 use crate::{Engine, Error, Prediction, QuestionSet};
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -229,13 +229,8 @@ impl Engine {
             if choice.labels().any(|label| label.trim().is_empty()) {
                 return Err(Error::InvalidChoice("labels must be nonblank"));
             }
-            if choice.labels().any(|label| label.contains(": ")) {
-                let mut seen = HashSet::with_capacity(choice.options().len());
-                for text in laya::SequenceBuilder::render_options(question) {
-                    if !seen.insert(text) {
-                        return Err(Error::InvalidChoice("option texts must be distinct"));
-                    }
-                }
+            if choice.labels().any(needs_render_check) {
+                check_option_texts(laya::SequenceBuilder::render_options(question))?;
             }
         }
         let predictor = Checked {
