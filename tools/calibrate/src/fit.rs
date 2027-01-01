@@ -62,7 +62,10 @@ impl Row {
             Some(n) => usize::try_from(n.as_u64()?).ok()?,
             None => logits.len(),
         };
-        if logits.len() != target.len() || !(1..=logits.len()).contains(&width) {
+        if logits.len() != target.len()
+            || !(1..=logits.len()).contains(&width)
+            || (TYPES[kind] == "noul" && width != 2)
+        {
             return None;
         }
         logits.truncate(width);
@@ -176,12 +179,20 @@ impl Temperatures {
 
     pub fn refit(&mut self, rows: &[Row]) -> Value {
         let mut counts = BTreeMap::new();
+        let mut informative = BTreeMap::new();
         let mut fitted = Vec::new();
         for (i, name) in TYPES.iter().enumerate() {
-            let subset: Vec<_> = rows.iter().filter(|r| r.kind == i).collect();
-            let mut groups: BTreeMap<&str, Vec<&Row>> = BTreeMap::new();
-            for &row in &subset {
-                groups.entry(&row.bucket).or_default().push(row);
+            let mut subset = Vec::new();
+            let mut groups: BTreeMap<&str, (usize, Vec<&Row>)> = BTreeMap::new();
+            for row in rows.iter().filter(|r| r.kind == i) {
+                let (count, group) = groups.entry(&row.bucket).or_default();
+                *count += 1;
+                // Equal logits stay uniform at every temperature. After centering,
+                // these rows (including singletons) contain only zeros.
+                if row.logits.iter().any(|&z| z != 0.0) {
+                    subset.push(row);
+                    group.push(row);
+                }
             }
             // A stale bucket would silently shadow a freshly fitted type.
             if subset.len() >= MIN_TYPE {
@@ -190,14 +201,19 @@ impl Temperatures {
                 let prefix = format!("{name}:");
                 self.by_bucket.retain(|key, _| !key.starts_with(&prefix));
             }
-            for (key, group) in groups {
-                counts.insert(key, group.len());
+            for (key, (count, group)) in groups {
+                counts.insert(key, count);
+                informative.insert(key, group.len());
                 if group.len() >= MIN_BUCKET {
                     self.by_bucket.insert(key.to_owned(), fit(&group));
                 }
             }
         }
-        json!({"n":rows.len(), "n_by_bucket":counts, "fitted_types":fitted})
+        json!({
+            "n":rows.len(), "n_by_bucket":counts, "fitted_types":fitted,
+            "n_informative":informative.values().sum::<usize>(),
+            "n_informative_by_bucket":informative
+        })
     }
 
     pub fn evaluate(&self, rows: &[Row]) -> Value {
