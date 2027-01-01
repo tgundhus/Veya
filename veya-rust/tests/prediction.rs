@@ -277,6 +277,29 @@ fn real_english_export() -> Result<(), Error> {
     assert!(scan.scan_usage().unwrap().windows > 1);
     assert!(scan["topic"].window().is_some());
 
+    // A normal prediction must never cite source offsets from an earlier scan.
+    let previous = scan.clone();
+    let replay = CallHooks::new().on_predict_start(move |ctx| ctx.skip(vec![previous.clone()]));
+    let options = PredictOptions::new().hooks(replay.clone());
+    let batch = BatchOptions::new().hooks(replay);
+    assert!(matches!(
+        engine.predict_with_options("short", &single, &options),
+        Err(Error::InvalidOutput)
+    ));
+    assert!(matches!(
+        engine.predict_independent("short", &single, &options),
+        Err(Error::InvalidOutput)
+    ));
+    assert!(matches!(
+        engine.predict_batch(&[json!("short")], &single, &batch),
+        Err(Error::InvalidOutput)
+    ));
+    let schema = json!({"properties":{"topic":{"enum":["payment","delivery"]}}});
+    assert!(matches!(
+        engine.decide_independent("short", &schema, &options),
+        Err(Error::InvalidOutput)
+    ));
+
     // A cached document cannot attribute its result to a window from a
     // previous scan. This call read no windows at all.
     let replay = CallHooks::new().on_predict_start(move |ctx| ctx.skip(vec![scan.clone()]));

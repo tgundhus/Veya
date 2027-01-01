@@ -265,6 +265,11 @@ impl Engine {
             return Err(Error::InvalidOutput);
         }
         for result in &results {
+            // Even a well-formed document aggregate cannot identify a source
+            // window for a call that never scanned this state.
+            if result.scan_usage().is_some() {
+                return Err(Error::InvalidOutput);
+            }
             validate(result, questions)?;
         }
         Ok(results)
