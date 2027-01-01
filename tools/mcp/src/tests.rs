@@ -119,6 +119,113 @@ fn route_batch_preserves_order_without_loading_weights() {
 }
 
 #[test]
+fn batch_schema_distinguishes_prediction_from_routing() {
+    let catalog = schema::list();
+    let input = |name: &str| &catalog.iter().find(|t| t["name"] == name).unwrap()["inputSchema"];
+    let schema = input("veya_predict_batch");
+    let item = &schema["properties"]["requests"]["items"];
+    assert_eq!(item["required"], json!(["state", "questions"]));
+    assert!(item["properties"].get("lang").is_some());
+    assert!(item["properties"].get("batch_size").is_none());
+    assert_eq!(item["additionalProperties"], false);
+    assert_eq!(
+        schema["oneOf"],
+        json!([
+            {"required":["requests"],"not":{"anyOf":[{"required":["states"]},{"required":["questions"]}]}},
+            {"required":["states","questions"],"not":{"required":["requests"]}}
+        ])
+    );
+    assert_eq!(
+        input("veya_route_batch")["properties"]["requests"]["items"]["required"],
+        json!(["state"])
+    );
+}
+
+fn questions(count: usize) -> Vec<Value> {
+    (0..count)
+        .map(|i| json!({"id":i.to_string(),"type":"noul","instructions":"Urgent?"}))
+        .collect()
+}
+
+#[test]
+fn invalid_batches_never_reach_the_worker() {
+    let run = |args| tools::run("veya_predict_batch", args, true, false, &mut never);
+    let item = json!({"state":"first","questions":questions(1)});
+    for size in [json!(0), json!(17), json!(1.5), json!("1"), Value::Null] {
+        for args in [
+            json!({"batch_size":size,"requests":[item]}),
+            json!({"batch_size":size,"states":["x"],"questions":questions(1)}),
+        ] {
+            assert_eq!(run(args), Err("invalid_batch_size"));
+        }
+    }
+    let full = json!({"state":"x","questions":questions(32)});
+    for args in [
+        json!({"requests":[]}),
+        json!({"states":[],"questions":questions(1)}),
+        json!({"requests":vec![&item;17]}),
+        json!({"states":vec!["x";17],"questions":questions(1)}),
+        json!({"requests":[full,full,item]}),
+        json!({"states":vec!["x";13],"questions":questions(5)}),
+        json!({"states":["x"],"questions":questions(33)}),
+    ] {
+        assert_eq!(run(args), Err("invalid_batch_size"));
+    }
+    for args in [
+        json!({"requests":[item],"states":["x"]}),
+        json!({"requests":[item],"questions":questions(1)}),
+    ] {
+        assert_eq!(run(args), Err("conflicting_controls"));
+    }
+    for bad in [
+        json!({"state":"x"}),
+        json!({"state":"x","questions":questions(1),"batch_size":1}),
+        json!({"state":"x","questions":questions(1),"min_confidence":2}),
+        json!({"state":"x","questions":questions(1),"states":["x"]}),
+    ] {
+        assert!(run(json!({"requests":[item,bad]})).is_err());
+    }
+}
+
+#[test]
+fn full_batches_keep_worker_shapes_and_per_request_controls() {
+    let shared = json!({"states":vec!["x";16],"questions":questions(4),"batch_size":16});
+    let rows = vec![json!({"model":"english"}); 16];
+    let result = tools::run("veya_predict_batch", shared, true, false, &mut |req| {
+        assert_eq!(req["op"], "predict_batch");
+        assert_eq!(req["batch_size"], 16);
+        Ok(json!({"rows":rows}))
+    })
+    .unwrap();
+    assert_eq!(result["rows"].as_array().unwrap().len(), 16);
+    let args = json!({"batch_size":1,"min_confidence":0.7,"requests":[
+        {"state":"first","questions":questions(32),"lang":"nb-NO"},
+        {"state":"second","questions":questions(32),"model":"english"}
+    ]});
+    let mut calls = Vec::new();
+    let result = tools::run("veya_predict_batch", args, true, false, &mut |req| {
+        assert_eq!(req["op"], "predict");
+        assert!(req.get("batch_size").is_none());
+        assert_eq!(req["min_confidence"], 0.7);
+        calls.push(req["language"].clone());
+        let model = if req["language"] == "en" {
+            "english"
+        } else {
+            "multilingual"
+        };
+        Ok(json!({"model":model,"answers":{"state":req["state"]}}))
+    })
+    .unwrap();
+    assert_eq!(calls, [json!("nb-no"), json!("en")]);
+    assert_eq!(result["requests"][0]["answers"]["state"], "first");
+    assert_eq!(result["requests"][1]["answers"]["state"], "second");
+    assert_eq!(
+        result["model_counts"],
+        json!({"multilingual":1,"english":1})
+    );
+}
+
+#[test]
 fn questions_and_presets_keep_caller_ownership() {
     for name in ["guard", "email", "triage", "moderation", "model_router"] {
         let args = json!({"state":"test","preset":name});

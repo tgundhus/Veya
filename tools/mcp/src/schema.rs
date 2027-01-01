@@ -32,7 +32,7 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "veya_predict_batch",
-        "Score up to 16 requests or supply states with one shared questions array.",
+        "Score 1–16 requests or 1–16 states with shared questions. Limit the total to 64 state and question pairs.",
     ),
     (
         "veya_preset",
@@ -92,8 +92,16 @@ fn descriptor(name: &str, description: &str) -> Value {
     if matches!(name, "veya_route" | "veya_route_batch") {
         props["explain"] = json!({"type":"boolean"});
     }
-    if matches!(name, "veya_predict_batch" | "veya_route_batch") {
+    if name == "veya_route_batch" {
         props["requests"] = json!({"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","required":["state"],"properties":{"state":state,"questions":questions}}});
+    }
+    if name == "veya_predict_batch" {
+        let mut item = props.clone();
+        item["state"] = state.clone();
+        item["questions"] = questions.clone();
+        props["requests"] = json!({"type":"array","minItems":1,"maxItems":16,"items":{
+            "type":"object","required":["state","questions"],"properties":item,"additionalProperties":false
+        }});
     }
     if matches!(name, "veya_predict_long" | "veya_predict_batch") {
         props["batch_size"] = json!({"type":"integer","minimum":1,"maximum":16});
@@ -124,7 +132,10 @@ fn descriptor(name: &str, description: &str) -> Value {
         "veya_predict_batch" => {
             props["states"] = json!({"type":"array","minItems":1,"maxItems":16,"items":state});
             props["questions"] = questions;
-            one_of = Some(json!([{"required":["requests"]},{"required":["states","questions"]}]));
+            one_of = Some(json!([
+                {"required":["requests"],"not":{"anyOf":[{"required":["states"]},{"required":["questions"]}]}},
+                {"required":["states","questions"],"not":{"required":["requests"]}}
+            ]));
         }
         "veya_status" | "veya_clear" => (),
         _ => {
