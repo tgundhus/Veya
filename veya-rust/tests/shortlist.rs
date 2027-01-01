@@ -21,6 +21,40 @@ fn lexical_ranking_keeps_order_for_ties_and_skips_small_catalogs() {
 }
 
 #[test]
+fn equivalent_unicode_words_share_weight_without_changing_option_ids() {
+    let labels = [("Ås", "kafé"), ("other", "unrelated"), ("A\u{30a}re", "by")];
+    for query in ["ÅRE", "A\u{30a}RE"] {
+        let rank = shortlist_choice(query, "", &labels, 1).unwrap();
+        assert_eq!(rank.labels, ["A\u{30a}re"]);
+        assert_eq!(rank.scores.unwrap(), [0.5_f64.sqrt()]);
+    }
+    let rank = shortlist_choice("A\u{30a}S Ås", "kafe\u{301}", &labels, 1).unwrap();
+    assert_eq!(rank.labels, ["Ås"]);
+    assert_eq!(rank.scores.unwrap(), [1.0]);
+    let distinct = shortlist_choice("As", "", &[("Ås", ""), ("As", "")], 1).unwrap();
+    assert_eq!(distinct.labels, ["As"]);
+}
+
+#[test]
+fn sparse_lexical_ranks_include_zero_ties_after_repeated_matches() {
+    let labels = [
+        ("alpha", "another result first"),
+        ("beta", "other result first"),
+        ("gamma", "inbox work inbox inbox work"),
+        ("delta", "other inbox work inbox"),
+    ];
+    let rank = shortlist_choice("inbox", "work", &labels, 3).unwrap();
+    assert_eq!(rank.labels, ["gamma", "delta", "alpha"]);
+    assert_eq!(
+        rank.scores.unwrap(),
+        [(2.0 / 3.0_f64).sqrt(), 0.5_f64.sqrt(), 0.0]
+    );
+    let miss = shortlist_choice("absent", "", &labels, 2).unwrap();
+    assert_eq!(miss.labels, ["alpha", "beta"]);
+    assert_eq!(miss.scores.unwrap(), [0.0, 0.0]);
+}
+
+#[test]
 fn proportional_word_vectors_keep_caller_order_at_the_cutoff() {
     let options = [
         ("mail", "calendar chat home work notes events plans today"),

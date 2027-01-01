@@ -12,6 +12,7 @@ pub use laya::{
 use laya::{LayaError, LayaPredictor};
 use serde::Serialize;
 use serde_json::Value;
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
 use crate::selection::check_catalog;
 use crate::{Engine, Error, Prediction, QuestionSet};
@@ -44,6 +45,17 @@ fn words(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
         })
 }
 
+fn add_words<'a>(out: &mut impl Extend<Cow<'a, str>>, text: &'a str) {
+    // Compose before splitting so a combining mark cannot divide a name.
+    // Keep caller labels unchanged and borrow words on the common path.
+    if text.is_ascii() || is_nfc_quick(text.chars()) == IsNormalized::Yes {
+        out.extend(words(text));
+    } else {
+        let normalized = text.nfc().collect::<String>();
+        out.extend(words(&normalized).map(|word| Cow::Owned(word.into_owned())));
+    }
+}
+
 /// Rank by the cosine of binary word vectors. This deterministic local fallback
 /// needs no embeddings. Ties preserve caller order, including zero-overlap labels.
 /// For caller-supplied vectors use [`LayaShortlist::shortlist_choice`].
@@ -67,7 +79,9 @@ pub fn shortlist_choice(
             passthrough: true,
         });
     }
-    let query: HashSet<_> = words(state).chain(words(instructions)).collect();
+    let mut query = HashSet::new();
+    add_words(&mut query, state);
+    add_words(&mut query, instructions);
     if query.is_empty() {
         return Ok(Shortlist {
             labels: options[..k]
@@ -87,21 +101,26 @@ pub fn shortlist_choice(
         .enumerate()
         .map(|(index, &(label, description))| {
             terms.clear();
-            terms.extend(words(label).chain(words(description)));
+            add_words(&mut terms, label);
+            add_words(&mut terms, description);
+            // For short requests, a miss needs no sort or denominator.
+            // Count matching query terms only once even in a repeated label.
+            let sparse = if query.len() <= 2 {
+                let hits = query.iter().filter(|word| terms.contains(word)).count();
+                if hits == 0 {
+                    return (index, 0.0);
+                }
+                Some(hits)
+            } else {
+                None
+            };
             terms.sort_unstable();
             terms.dedup();
             // Rank squared cosines before rounding the square root. The
             // query length is common to every option and empty sets score 0.
-            // Short commands often have only one or two distinct terms.
-            // Look those up in the sorted option instead of hashing every word.
-            let overlap = if query.len() <= 2 {
-                query
-                    .iter()
-                    .filter(|word| terms.binary_search(word).is_ok())
-                    .count()
-            } else {
-                terms.iter().filter(|word| query.contains(*word)).count()
-            } as f64;
+            let overlap = sparse
+                .unwrap_or_else(|| terms.iter().filter(|word| query.contains(*word)).count())
+                as f64;
             (index, overlap * overlap / terms.len().max(1) as f64)
         })
         .collect();
