@@ -268,6 +268,55 @@ fn large_catalogs_score_only_finalists() {
 }
 
 #[test]
+fn tournament_stops_at_the_failed_round_and_preserves_public_errors() {
+    let choices: Vec<_> = (0..8).map(|i| json!([i.to_string(), ""])).collect();
+    let mut args = json!({"state":"private","group_size":2,"questions":[
+        {"type":"choice","id":"team","instructions":"Pick","options":choices}
+    ]});
+    for (failure, expected) in [
+        (
+            Ok(json!({"error":"truncated","detail":"private"})),
+            "truncated",
+        ),
+        (Err("worker_failed"), "worker_failed"),
+        (Ok(json!({"error":"private"})), "inference_failed"),
+        (Ok(json!({"answers":{}})), "tournament_failed"),
+        (
+            Ok(json!({"answers":{"0":{"choice":"outside"},"1":{"choice":"4"}}})),
+            "tournament_failed",
+        ),
+    ] {
+        let mut calls = 0;
+        let result = tools::run("veya_tournament", args.clone(), false, true, &mut |req| {
+            calls += 1;
+            if calls == 2 {
+                assert_eq!(req["questions"].as_array().unwrap().len(), 2);
+                return failure.clone();
+            }
+            assert_eq!(calls, 1);
+            let mut answers = json!({});
+            for q in req["questions"].as_array().unwrap() {
+                answers[q["id"].as_str().unwrap()] = json!({"choice":q["options"][0][0]});
+            }
+            Ok(json!({"answers":answers}))
+        });
+        assert_eq!(result, Err(expected));
+        assert_eq!(calls, 2);
+    }
+    args["state"] = json!("x".repeat(MAX_FRAME));
+    assert_eq!(
+        tools::run("veya_tournament", args.clone(), false, true, &mut never),
+        Err("request_too_large")
+    );
+    args["state"] = json!("x");
+    args["questions"][0]["options"][0][0] = json!("1");
+    assert_eq!(
+        tools::run("veya_tournament", args, false, true, &mut never),
+        Err("invalid_options")
+    );
+}
+
+#[test]
 fn false_and_null_stay_distinct() {
     let result = tools::run(
         "veya_decide",

@@ -171,6 +171,9 @@ fn narrow(body: &mut Value, shortlist: bool, call: &mut Call<'_>) -> Result<Valu
             metadata[id] = json!(info);
             info.labels
         } else {
+            // The round callback must return a core error. Keep invoke's public
+            // error code separate from malformed winners or an invalid catalog.
+            let mut failure = "tournament_failed";
             let info = tournament(&options, limit, |groups| {
                 let mut selected = Vec::new();
                 for chunk in groups.chunks(32) {
@@ -188,7 +191,10 @@ fn narrow(body: &mut Value, shortlist: bool, call: &mut Call<'_>) -> Result<Valu
                         "op":"predict", "state":state,
                         "language":language, "questions":qs
                     });
-                    let out = invoke(call, request).map_err(|_| Error::InvalidOutput)?;
+                    let out = invoke(call, request).map_err(|code| {
+                        failure = code;
+                        Error::InvalidOutput
+                    })?;
                     for i in 0..chunk.len() {
                         let label = out["answers"][i.to_string()]["choice"]
                             .as_str()
@@ -198,7 +204,10 @@ fn narrow(body: &mut Value, shortlist: bool, call: &mut Call<'_>) -> Result<Valu
                 }
                 Ok(selected)
             })
-            .map_err(|_| "tournament_failed")?;
+            .map_err(|err| match err {
+                Error::InvalidChoice(_) => "invalid_options",
+                _ => failure,
+            })?;
             metadata[id] = json!(info);
             info.labels
         };
