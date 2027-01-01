@@ -25,12 +25,43 @@ fn invalid_frame() -> io::Error {
 fn read_frame(reader: &mut impl BufRead) -> io::Result<Value> {
     let mut bytes = Vec::new();
     reader
-        .take(MAX_FRAME as u64 + 1)
+        .take(MAX_FRAME as u64 + 2)
         .read_until(b'\n', &mut bytes)?;
     if bytes.pop() != Some(b'\n') {
         return Err(invalid_frame());
     }
+    if bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    if bytes.len() > MAX_FRAME {
+        return Err(invalid_frame());
+    }
     wire::parse(&bytes).map_err(|_| invalid_frame())
+}
+
+fn valid_handshake(frame: &Value) -> bool {
+    frame.as_object().is_some_and(|fields| fields.len() == 2)
+        && frame["ready"] == true
+        && frame["version"].as_u64() == Some(1)
+}
+
+fn response_body(mut frame: Value, id: u64) -> io::Result<Value> {
+    let fields = frame.as_object_mut().ok_or_else(invalid_frame)?;
+    if fields.remove("id").and_then(|value| value.as_u64()) != Some(id)
+        || fields.is_empty()
+        || fields.contains_key("ready")
+        || fields.contains_key("version")
+    {
+        return Err(invalid_frame());
+    }
+    // A valid request error is reusable. Never expose a mixed success/error
+    // frame to front ends that interpret a missing string code as success.
+    if let Some(error) = fields.get("error")
+        && (fields.len() != 1 || error.as_str().is_none_or(|code| code.trim().is_empty()))
+    {
+        return Err(invalid_frame());
+    }
+    Ok(frame)
 }
 
 // Some characters take six bytes on the wire. Bound the serialized frame as
@@ -207,7 +238,7 @@ impl Worker {
             .name("veya-worker-io".into())
             .spawn(move || pump(input, output, rx, reply))?;
         let ready = worker.receive(budget)?;
-        if ready["version"] != 1 || ready["ready"] != true {
+        if !valid_handshake(&ready) {
             return Err(invalid_frame());
         }
         Ok(worker)
@@ -259,15 +290,7 @@ impl Worker {
                 "worker unavailable",
             ));
         }
-        let mut response = self.receive(budget)?;
-        if response["id"].as_u64() != Some(id) {
-            self.stop();
-            return Err(invalid_frame());
-        }
-        response
-            .as_object_mut()
-            .ok_or_else(invalid_frame)?
-            .remove("id");
+        let response = response_body(self.receive(budget)?, id).inspect_err(|_| self.stop())?;
         self.next_id = if id == MAX_ID { 1 } else { id + 1 };
         Ok(response)
     }
@@ -300,11 +323,57 @@ mod tests {
 
     #[test]
     fn strict_maximum_and_newline() {
-        let mut bytes = vec![b' '; MAX_FRAME - 2];
-        bytes.extend(b"{}\n");
-        assert!(read_frame(&mut bytes.as_slice()).is_ok());
-        bytes.insert(0, b' ');
-        assert!(read_frame(&mut bytes.as_slice()).is_err());
+        for ending in ["\n", "\r\n"] {
+            let mut bytes = vec![b' '; MAX_FRAME - 2];
+            bytes.extend(b"{}");
+            bytes.extend(ending.as_bytes());
+            assert!(read_frame(&mut bytes.as_slice()).is_ok());
+            bytes.insert(0, b' ');
+            assert!(read_frame(&mut bytes.as_slice()).is_err());
+        }
+        assert!(read_frame(&mut &b"{}\r"[..]).is_err());
+    }
+
+    #[test]
+    fn startup_requires_only_the_v1_handshake() {
+        use serde_json::json;
+        assert!(valid_handshake(&json!({"version":1,"ready":true})));
+        for frame in [
+            json!({"ready":true,"version":2}),
+            json!({"ready":false,"version":1}),
+            json!({"ready":true,"version":1,"id":1}),
+            json!({"ready":true,"version":1,"error":"invalid_request"}),
+        ] {
+            assert!(!valid_handshake(&frame));
+        }
+    }
+
+    #[test]
+    fn request_errors_and_success_replies_are_mutually_exclusive() {
+        use serde_json::json;
+        for frame in [
+            json!({"id":7}),
+            json!({"id":8,"cleared":true}),
+            json!({"id":7,"ready":true,"version":1}),
+            json!({"id":7,"error":"invalid_request","cleared":true}),
+            json!({"id":7,"error":false}),
+            json!({"id":7,"error":null}),
+            json!({"id":7,"error":" "}),
+        ] {
+            assert_eq!(
+                response_body(frame, 7).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        for expected in [
+            json!({"error":"invalid_request"}),
+            json!({"cleared":true}),
+            json!({"model":"english","fields":{"error":null,"version":1}}),
+        ] {
+            let mut frame = expected.clone();
+            frame["id"] = json!(7);
+            assert_eq!(response_body(frame, 7).unwrap(), expected);
+        }
     }
 
     #[test]
