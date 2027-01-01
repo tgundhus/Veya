@@ -242,6 +242,8 @@ fn real_english_export() -> Result<(), Error> {
     assert!(engine.decide_batch(&states[..1], &schema, &batch_options)?[0]["priority"].is_null());
     check_replayed_threshold(&engine, &states[0])?;
     check_single_row_hooks(&engine)?;
+    check_isolated_inputs_and_projection(&engine)?;
+    check_unhooked_prediction(&engine)?;
 
     assert!(
         engine
@@ -432,6 +434,79 @@ fn check_single_row_hooks(engine: &Engine) -> Result<(), Error> {
             engine.decide_independent(state, &schema, &options),
             Err(Error::InvalidOutput)
         ));
+    }
+    Ok(())
+}
+
+fn check_unhooked_prediction(engine: &Engine) -> Result<(), Error> {
+    let questions = QuestionSet::new().with(
+        "team",
+        Question::choice_labels("Topic?", ["billing", "delivery"])?,
+    )?;
+    let state = json!({"request":"Where is my package?"});
+    let options = PredictOptions::new()
+        .lang("en")
+        .min_confidence(MinConfidence::scalar(1.0)?);
+    let direct = engine.predict_with_options(state.clone(), &questions, &options)?;
+    let observed = engine.predict_with_options(
+        state.clone(),
+        &questions,
+        &options.hooks(CallHooks::new().on_predict_end(|_| Ok(()))),
+    )?;
+    assert_eq!(direct.usage(), observed.usage());
+    assert_eq!(direct.state_usage(), observed.state_usage());
+    assert_eq!(
+        direct["team"].as_choice().unwrap().probabilities,
+        observed["team"].as_choice().unwrap().probabilities
+    );
+    assert_eq!(
+        direct["team"].low_confidence(),
+        observed["team"].low_confidence()
+    );
+    assert_eq!(direct["team"].abstention_threshold(), Some(1.0));
+    assert!(engine.predict(state, &QuestionSet::new())?.is_empty());
+    Ok(())
+}
+
+fn check_isolated_inputs_and_projection(engine: &Engine) -> Result<(), Error> {
+    let schema = json!({
+        "properties":{
+            "urgent":{"type":"boolean"},
+            "team":{"enum":["support", "billing", "delivery"]},
+            "rank":{"type":"integer","minimum":5,"maximum":8}
+        }
+    });
+    let questions = laya::questions_from_json_schema(&schema)?;
+    let state = json!({"request":["My delivery is late."]});
+    let gate = MinConfidence::map([("noul:2", 0.0), ("choice:3-5", 1.0), ("default", 0.0)])?;
+    let options = PredictOptions::new().min_confidence(gate);
+    let original = state.clone();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let record = observed.clone();
+    let hook = CallHooks::new().on_predict_start(move |ctx| {
+        record.lock().unwrap().push(ctx.states[0].take());
+        ctx.states[0] = json!("Please check my bill.");
+        Ok(())
+    });
+    let answers = engine.predict_independent(
+        state.clone(),
+        &questions,
+        &options.clone().hooks(hook.clone()),
+    )?;
+    assert_eq!(*observed.lock().unwrap(), vec![original.clone(); 3]);
+    let fields = engine.decide_independent(state, &schema, &options.clone().hooks(hook))?;
+    assert_eq!(*observed.lock().unwrap(), vec![original; 6]);
+    assert!(fields.keys().map(String::as_str).eq(questions.ids()));
+    for ((id, property), answer) in schema["properties"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .zip(answers)
+    {
+        assert_eq!(answer.ids(), [id.as_str()]);
+        let single = json!({"properties":{(id): property}});
+        let alone = engine.decide_with_options("Please check my bill.", &single, &options)?;
+        assert_eq!(fields[id], alone[id]);
     }
     Ok(())
 }

@@ -247,6 +247,13 @@ impl Engine {
         questions: &QuestionSet,
         options: &PredictOptions,
     ) -> Result<Prediction, Error> {
+        // Without substitution hooks the engine consumes the owned state
+        // directly. Its borrowed batch API would first copy the whole value.
+        if options.hooks.is_empty() {
+            let row = self.0.predict_with_options(state, questions, options)?;
+            validate(&row, questions)?;
+            return Ok(row);
+        }
         // Laya's single-state API keeps only the first post-hook row.
         // Check the complete response before associating it with this state.
         self.validated_batch(&[state], questions, &single_batch_options(options))?
@@ -281,14 +288,16 @@ impl Engine {
         questions: &QuestionSet,
         options: &PredictOptions,
     ) -> impl Iterator<Item = Result<Prediction, Error>> {
-        let states = std::iter::repeat_n(state, questions.len());
-        questions
-            .iter()
-            .zip(states)
-            .map(move |((id, question), state)| {
-                let single = QuestionSet::new().with(id, question.clone())?;
-                self.validated_row(state, &single, options)
-            })
+        // Laya gives each hook its own copy of the borrowed batch. Reuse
+        // the pristine input and call options across isolated questions.
+        let states = [state];
+        let batch = single_batch_options(options);
+        questions.iter().map(move |(id, question)| {
+            let single = QuestionSet::new().with(id, question.clone())?;
+            self.validated_batch(&states, &single, &batch)?
+                .pop()
+                .ok_or(Error::InvalidOutput)
+        })
     }
 
     /// Return one typed answer per question in declaration order.
@@ -434,11 +443,17 @@ impl Engine {
         options: &PredictOptions,
     ) -> Result<Map<String, Value>, Error> {
         let questions = questions_from_json_schema(schema)?;
-        let mut fields = Map::new();
+        // answers_to_json parses the entire schema on each call. Combine
+        // only the validated answers for projection, never for inference.
+        let mut answers = std::collections::HashMap::with_capacity(questions.len());
         for row in self.independent_rows(state.into(), &questions, options) {
-            fields.extend(project(&row?, schema, options.min_confidence.as_ref())?);
+            let row = row?;
+            let (id, answer) = row.iter().next().ok_or(Error::InvalidOutput)?;
+            answers.insert(id.to_owned(), answer.clone());
         }
-        Ok(fields)
+        let ids = questions.ids().map(str::to_owned).collect();
+        let combined = Prediction::new("", ids, answers, laya::Usage::default());
+        project(&combined, schema, options.min_confidence.as_ref())
     }
 
     /// Apply the same schema and confidence gate to a batch, preserving state order.
