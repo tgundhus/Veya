@@ -118,6 +118,9 @@ impl Definition {
         if kind != Some("noul") && raw.get("labels").is_some() {
             return Err("custom labels require a noul question".into());
         }
+        if kind != Some("noul") && (raw.get("if_false").is_some() || raw.get("if_true").is_some()) {
+            return Err("if_false and if_true require a noul question".into());
+        }
         let (question, labels) = match (kind, criteria) {
             (Some("choice"), Value::Object(map)) => {
                 let labels: Vec<_> = map.keys().cloned().map(Value::String).collect();
@@ -249,14 +252,20 @@ impl Definition {
         let mut assigned = HashSet::new();
         for (key, value) in map {
             let typed_key = serde_json::from_str::<Value>(key).ok();
-            let i = self
+            // JSON object keys cannot distinguish true from the string "true".
+            // Never assign a weight based on which label happens to come first.
+            let mut matches = self
                 .labels
                 .iter()
-                .position(|v| match v.as_str() {
+                .enumerate()
+                .filter(|(_, v)| match v.as_str() {
                     Some(label) => label == key,
-                    None => typed_key.as_ref() == Some(v),
-                })
-                .ok_or("gold contains an unknown label")?;
+                    None => typed_key.as_ref() == Some(*v),
+                });
+            let (i, _) = matches.next().ok_or("gold contains an unknown label")?;
+            if matches.next().is_some() {
+                return Err("gold contains an ambiguous label".into());
+            }
             if !assigned.insert(i) {
                 return Err("gold assigns the same outcome twice".into());
             }
@@ -408,6 +417,12 @@ impl<T: LayaTokenizer> Encoder<T> {
             if id.trim().is_empty() {
                 return Err("empty question identifier".into());
             }
+            if raw
+                .get("id")
+                .is_some_and(|v| v.as_str() != Some(id.as_str()))
+            {
+                return Err("question id must match its key".into());
+            }
             let def = Definition::parse(raw)?;
             if let Some(mut target) = def.target(row, id)? {
                 // Existing gold and teacher distributions already encode uncertainty.
@@ -550,6 +565,9 @@ pub fn compatible_csv(train: &Path, validation: &Path) -> Result<()> {
 }
 
 pub fn load(model_dir: &Path, data: &Path, smoothing: f64) -> Result<Vec<Item>> {
+    if !(0.0..1.0).contains(&smoothing) {
+        return Err("label smoothing must be at least zero and less than one".into());
+    }
     let tokenizer = model_dir.join("tokenizer");
     let special = crate::tokenizer_config(model_dir)?;
     let enc = Encoder {
@@ -612,6 +630,64 @@ mod tests {
             }),
             config: LayaConfig::parse("{}").unwrap(),
             smoothing: 0.,
+        }
+    }
+
+    #[test]
+    fn invalid_label_smoothing_is_rejected_before_loading_files() {
+        let missing = Path::new("missing-training-input");
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, 1.0, 1.1] {
+            let err = load(missing, missing, value).unwrap_err();
+            assert!(
+                err.to_string().contains("label smoothing"),
+                "{value}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn embedded_question_ids_must_match_the_supervised_key() {
+        let enc = encoder();
+        let mut row = json!({
+            "state":"Please help",
+            "questions":{"urgent":{"type":"noul","instructions":"Urgent?"}},
+            "expected":{"urgent":true}
+        });
+        let mut items = Vec::new();
+        enc.json_row(&row, &mut items).unwrap();
+        row["questions"]["urgent"]["id"] = json!("urgent");
+        enc.json_row(&row, &mut items).unwrap();
+        assert_eq!(items[0].ids, items[1].ids);
+        for bad in [json!("other"), json!(""), json!(1), Value::Null] {
+            row["questions"]["urgent"]["id"] = bad;
+            assert!(enc.json_row(&row, &mut items).is_err());
+        }
+        assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn choice_and_score_reject_boolean_descriptions() {
+        for kind in ["choice", "score"] {
+            for field in ["if_false", "if_true"] {
+                let mut raw =
+                    json!({"type":kind,"instructions":"Level?","criteria":["low","high"]});
+                assert!(Definition::parse(&raw).is_ok());
+                raw[field] = json!("unexpected");
+                assert!(Definition::parse(&raw).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_gold_keys_cannot_select_by_label_order() {
+        for criteria in [json!([true, "true"]), json!(["true", true])] {
+            let def = Definition::parse(&json!({
+                "type":"choice","instructions":"Which type?","criteria":criteria
+            }))
+            .unwrap();
+            assert!(def.gold(&json!({"probabilities":{"true":1}})).is_err());
+            let row = json!({"teacher_answers":[{"x":true},{"x":"true"}]});
+            assert_eq!(def.target(&row, "x").unwrap().unwrap(), [0.5, 0.5]);
         }
     }
 
