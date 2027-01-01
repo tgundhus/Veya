@@ -43,7 +43,7 @@ fn decode_keeps_catalog_order_defaults_and_id_independent_cache_keys() {
     let Ok((MAX_ID, Frame::Select(second))) = decode(&serde_json::to_vec(&value).unwrap()) else {
         panic!("selection with leading op should decode");
     };
-    assert_eq!(json!(first), json!(second));
+    assert_eq!(first.cache_key(), second.cache_key());
     assert_eq!(decode(br#"{"op":"clear","id":3}"#).unwrap().0, 3);
 }
 
@@ -235,6 +235,47 @@ fn startup_failure_never_silently_changes_routing() {
 }
 
 #[test]
+fn cached_selections_preserve_field_boundaries_and_every_decision_setting() {
+    let base = json!({
+        "id":1, "state":"Åpne", "instructions":" Teams", "cache":true,
+        "options":[["a","bc"],["d","e"]]
+    });
+    let key = |value: Value| {
+        serde_json::from_value::<Request>(value)
+            .unwrap()
+            .cache_key()
+    };
+    let original = key(base.clone());
+    let mut same = base.clone();
+    same["id"] = json!(2);
+    same["language"] = json!("auto");
+    assert_eq!(original, key(same));
+    for (field, value) in [
+        ("state", json!("åpne")),
+        ("instructions", json!(" Other")),
+        ("options", json!([["ab", "c"], ["d", "e"]])),
+        ("options", json!([["a", "bc"], ["d", "f"]])),
+        ("options", json!([["d", "e"], ["a", "bc"]])),
+        ("options", json!([["a", "bc"]])),
+        ("min_confidence", json!(0.8)),
+        ("min_margin", json!(0.01)),
+        ("canonical_order", json!(false)),
+        ("verify_order", json!(false)),
+        ("fallback_description", json!("different")),
+        ("language", json!("en")),
+        ("input_limit", json!("head")),
+    ] {
+        let mut changed = base.clone();
+        changed[field] = value;
+        assert_ne!(original, key(changed), "{field}");
+    }
+    let mut shifted = base;
+    shifted["state"] = json!("Åpne ");
+    shifted["instructions"] = json!("Teams");
+    assert_ne!(original, key(shifted));
+}
+
+#[test]
 fn cache_retains_the_route_and_abstention_but_never_a_failed_inference() {
     let mut cache = Cache::default();
     for outcome in [Outcome::InvalidOutput, Outcome::Truncated] {
@@ -252,6 +293,9 @@ fn cache_retains_the_route_and_abstention_but_never_a_failed_inference() {
     let hit = cache.get(&[0; 32]).unwrap();
     assert_eq!(hit.model, "multilingual");
     assert_eq!(hit.decision, result);
+    for _ in 0..MAX_ENTRIES {
+        assert_eq!(cache.get(&[0; 32]).unwrap().decision, result);
+    }
     cache.add([255; 32], "english", result);
     assert!(cache.get(&[1; 32]).is_none());
     assert!(cache.get(&[0; 32]).is_some());

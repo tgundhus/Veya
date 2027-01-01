@@ -8,7 +8,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use veya_core::{
@@ -85,10 +85,9 @@ impl Settings {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
-    #[serde(skip_serializing)]
     id: u64,
     state: String,
     instructions: String,
@@ -157,6 +156,46 @@ struct TypedRequest {
 }
 
 impl Request {
+    // The cache lives in this process only. Frame each string by byte
+    // length so adjacent fields stay distinct without re-encoding JSON.
+    fn cache_key(&self) -> [u8; 32] {
+        fn text(digest: &mut Sha256, value: &str) {
+            digest.update(value.len().to_le_bytes());
+            digest.update(value.as_bytes());
+        }
+
+        // Exhaustive so a new selection setting must be considered here.
+        let Self {
+            id: _,
+            cache: _,
+            state,
+            instructions,
+            options,
+            min_confidence,
+            min_margin,
+            verify_order,
+            canonical_order,
+            fallback_description,
+            language,
+            input_limit,
+        } = self;
+        let mut digest = Sha256::new();
+        text(&mut digest, state);
+        text(&mut digest, instructions);
+        digest.update(options.len().to_le_bytes());
+        for (label, description) in options {
+            text(&mut digest, label);
+            text(&mut digest, description);
+        }
+        digest.update(min_confidence.to_le_bytes());
+        digest.update(min_margin.to_le_bytes());
+        digest.update([u8::from(*verify_order), u8::from(*canonical_order)]);
+        text(&mut digest, fallback_description);
+        text(&mut digest, language);
+        text(&mut digest, input_limit);
+        digest.finalize().into()
+    }
+
     fn valid(&self) -> bool {
         (1..=90).contains(&self.options.len())
             && self
@@ -284,8 +323,10 @@ struct Cache(VecDeque<CachedSelection>);
 impl Cache {
     fn get(&mut self, key: &[u8; 32]) -> Option<&CachedSelection> {
         let index = self.0.iter().rposition(|item| &item.key == key)?;
-        let entry = self.0.remove(index)?;
-        self.0.push_back(entry);
+        if index + 1 != self.0.len() {
+            let entry = self.0.remove(index)?;
+            self.0.push_back(entry);
+        }
         self.0.back()
     }
 
@@ -430,16 +471,7 @@ impl Session {
             "model" => InputLimit::Model,
             _ => return Err(INVALID),
         };
-        // Include the complete catalog (order, descriptions), language, limits and policy.
-        // Stream the request into the digest to avoid a second plaintext buffer.
-        // The correlation ID is excluded. Only the digest, route and decision persist.
-        let key = if request.cache {
-            let mut hasher = Sha256::new();
-            serde_json::to_writer(&mut hasher, &request).map_err(|_| INVALID)?;
-            Some(<[u8; 32]>::from(hasher.finalize()))
-        } else {
-            None
-        };
+        let key = request.cache.then(|| request.cache_key());
         let make_reply = |result: &Decision, model: &str, cached: bool| {
             let mut reply = json!(result);
             reply["id"] = json!(request.id);
