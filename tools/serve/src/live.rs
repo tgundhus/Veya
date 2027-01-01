@@ -64,6 +64,25 @@ fn loopback_routes_share_one_local_worker() {
         json!({"states":[state,state],"questions":questions}),
     );
     assert_eq!(batch["results"][1], legacy);
+    let (status, mixed) = post(
+        "/v1/systemone/batch",
+        json!({"states":[state,"My invoice is wrong."],"questions":{
+            "topic":{"type":"choice","instructions":"Topic?","criteria":{"access":"password","billing":"charges"}},
+            "rating":{"type":"score","instructions":"Priority?","criteria":["low","normal","high"]}
+        }}),
+    );
+    assert_eq!(status, 200);
+    let rows = mixed["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        let answers = &row["answers"];
+        assert!(matches!(
+            answers["topic"]["choice"].as_str(),
+            Some("access" | "billing")
+        ));
+        assert_eq!(answers["rating"]["legend"]["2"], "high");
+        assert!(answers["rating"]["x_jev_confidence"].is_number());
+    }
     assert_eq!(post("/predict_long", payload).0, 200);
     let (_, decision) = post(
         "/decide",
