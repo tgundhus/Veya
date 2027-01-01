@@ -83,14 +83,15 @@ fn request(source: impl Read, op: &str) -> io::Result<Vec<u8>> {
     // Keep the original fields byte-for-byte. Re-serializing a Value would
     // silently collapse duplicate keys before the typed worker parser saw them.
     let mut line = Vec::with_capacity(raw.len() + 32);
-    line.push(b'{');
+    let start = raw.len() - raw.trim_ascii_start().len() + 1;
+    line.extend_from_slice(&raw[..start]);
     if !obj.contains_key("id") {
         line.extend_from_slice(br#""id":1,"#);
     }
     if !obj.contains_key("op") {
         write!(line, r#""op":"{op}","#)?;
     }
-    line.extend_from_slice(&raw.trim_ascii_start()[1..]);
+    line.extend_from_slice(&raw[start..]);
     if line.len() > MAX_LINE {
         return Err(invalid());
     }

@@ -123,6 +123,24 @@ fn bound_includes_operation_id_and_utf8_bytes() {
 }
 
 #[test]
+fn leading_whitespace_counts_after_inserting_defaults() {
+    for body in [
+        r#"{"state":"x"}"#,
+        r#"{"state":"x","id":2}"#,
+        r#"{"state":"x","op":"predict"}"#,
+    ] {
+        let overhead = request(body.as_bytes(), "predict").unwrap().len();
+        let padding = " ".repeat(MAX_LINE - overhead);
+        let exact = format!("\u{feff}{padding}{body}\r\n");
+        let encoded = request(exact.as_bytes(), "predict").unwrap();
+        assert_eq!(encoded.len(), MAX_LINE);
+        assert!(encoded.starts_with(padding.as_bytes()));
+        let excess = format!("\u{feff}{padding}\t{body}\r\n");
+        assert!(request(excess.as_bytes(), "predict").is_err());
+    }
+}
+
+#[test]
 fn command_prints_one_result_and_no_handshake() {
     for (reply, code) in [
         (json!({"id":9,"reason":"low_confidence","passes":1}), 0u8),
