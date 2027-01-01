@@ -333,3 +333,62 @@ fn native_reductions_preserve_mixed_questions() -> Result<(), Error> {
     assert!(result.get("urgent").unwrap().as_noul().is_some());
     Ok(())
 }
+
+#[test]
+#[ignore = "requires local English ONNX export and ONNX Runtime"]
+fn invalid_reduction_limits_take_precedence_over_catalog_errors() -> Result<(), Error> {
+    let engine = Engine::open(
+        std::env::var_os("VEYA_TEST_MODEL").expect("set VEYA_TEST_MODEL"),
+        std::env::var_os("ORT_DYLIB_PATH").expect("set ORT_DYLIB_PATH"),
+        2.try_into().unwrap(),
+    )?;
+    let questions = QuestionSet::new().with(
+        "team",
+        Question::choice_labels("Which team?", ["access", " ", "sales"])?,
+    )?;
+    assert!(matches!(
+        engine.predict_shortlist("work", &questions, |_| panic!("unexpected embedding"), 0),
+        Err(Error::InvalidInput)
+    ));
+    for size in [0, 1] {
+        assert!(matches!(
+            engine.predict_tournament("work", &questions, size),
+            Err(Error::InvalidInput)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local English ONNX export and ONNX Runtime"]
+fn extreme_embedding_scales_preserve_signed_ranks_and_ties() -> Result<(), Error> {
+    let engine = Engine::open(
+        std::env::var_os("VEYA_TEST_MODEL").expect("set VEYA_TEST_MODEL"),
+        std::env::var_os("ORT_DYLIB_PATH").expect("set ORT_DYLIB_PATH"),
+        2.try_into().unwrap(),
+    )?;
+    let questions = QuestionSet::new().with(
+        "team",
+        Question::choice_labels("Which team?", ["sales", "other", "support", "billing"])?,
+    )?;
+    for scale in [1.0, f64::MAX, f64::from_bits(1)] {
+        let result = engine.predict_shortlist(
+            "I paid twice.",
+            &questions,
+            |_| {
+                Ok(vec![
+                    vec![scale, 0.0],
+                    vec![-scale, 0.0],
+                    vec![0.0, 0.0],
+                    vec![-1.0, 0.0],
+                    vec![scale, f64::NAN],
+                ])
+            },
+            3,
+        )?;
+        let rank = &result.shortlist().unwrap()["team"];
+        assert_eq!(rank.labels, ["billing", "other", "sales"]);
+        assert_eq!(rank.scores.as_deref().unwrap(), [1.0, 0.0, -1.0]);
+    }
+    Ok(())
+}

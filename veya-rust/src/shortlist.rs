@@ -256,8 +256,30 @@ impl Engine {
         embed: impl Fn(&[String]) -> laya::Result<Vec<Vec<f64>>>,
         k: usize,
     ) -> Result<Prediction, Error> {
+        if k == 0 {
+            return Err(Error::InvalidInput);
+        }
         self.checked_rounds(questions, |predictor| {
-            LayaShortlist::predict(predictor, state, questions, embed, k)
+            let scaled = |texts: &[String]| {
+                let mut rows = embed(texts)?;
+                for row in &mut rows {
+                    // Leave ordinary inputs untouched. Outside this range,
+                    // rescale before Laya squares and sums the components.
+                    // Non-finite entries are zeroed by Laya as usual.
+                    let peak = row
+                        .iter()
+                        .filter(|v| v.is_finite())
+                        .map(|v| v.abs())
+                        .fold(0.0, f64::max);
+                    if peak > 0.0 && !(1e-140..=1e140).contains(&peak) {
+                        for value in row {
+                            *value /= peak;
+                        }
+                    }
+                }
+                Ok(rows)
+            };
+            LayaShortlist::predict(predictor, state, questions, scaled, k)
         })
     }
 
@@ -269,6 +291,9 @@ impl Engine {
         questions: &QuestionSet,
         group_size: usize,
     ) -> Result<Prediction, Error> {
+        if group_size < 2 {
+            return Err(Error::InvalidInput);
+        }
         self.checked_rounds(questions, |predictor| {
             LayaShortlist::predict_tournament(predictor, state, questions, group_size)
         })
