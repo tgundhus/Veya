@@ -31,6 +31,8 @@ This operation also requires `instructions` (string) and `options`
 (1 to 90 distinct string label and description pairs).
 The remaining fields default to the example values. The reserved fallback label is
 `other`. Labels must be nonblank, control-free and at most 512 UTF-8 bytes.
+Rendered options, including the fallback, must remain distinct after Unicode
+NFC normalization. Successful replies preserve the original label exactly.
 Input limit `head` or `model` also rejects input token counts at or above the
 corresponding checkpoint limit.
 Cache is opt-in per request. Clients must clear memory on privacy or session changes.
@@ -57,6 +59,9 @@ for that field. Unconstrained strings and nested objects are unsupported.
 {"id":3,"op":"decide","state":"I forgot my password and need help urgently.","min_confidence":0.75,"schema":{"type":"object","properties":{"team":{"enum":["payment","delivery","access"],"description":"Which team should help?"},"urgent":{"type":"boolean","description":"Does the user request urgent help?"},"priority":{"type":"integer","minimum":1,"maximum":3}}}}
 ```
 
+Every object in the schema must have unique keys. Repeating a field or
+constraint returns `invalid_request` before inference.
+
 The reply contains a value for each field. An optional `min_confidence` in
 [0, 1] gates each field independently. Below-threshold fields become JSON
 null. Omitting the threshold leaves the gate off. An explicit
@@ -74,7 +79,11 @@ request. The operation never reads or writes the selection cache. Passing
 ## Predict
 
 Use `predict` when the caller needs the scores behind each answer. Send an
-ordered array of 1–32 questions with unique string IDs and string instructions.
+ordered array of 1–32 question objects with unique string IDs and string
+instructions. Each object must name its fields, including `type`, `id` and
+`instructions`. A positional array in place of a question returns
+`invalid_request` in all three prediction operations. Choice option pairs
+remain ordered arrays of label and description.
 Question IDs and choice labels must be nonblank, control-free and at most
 512 UTF-8 bytes each. Omit unused options. The three prediction operations
 reject unknown fields and never read or write cached selections.
@@ -167,8 +176,10 @@ below is the worker's reply.
 {"id":5,"error":"invalid_request"}
 ```
 
-Invalid requests return `invalid_request`. An invalid or missing id, or a
-frame that cannot be parsed, returns id 0. Other codes include `truncated`,
+Invalid requests return `invalid_request`. An invalid or missing id, conflicting
+top-level ids, or a frame that cannot be parsed returns id 0. Repeating the
+same valid id rejects the frame but preserves that id in the error reply.
+Other codes include `truncated`,
 `invalid_output`, `inference_failed` and `response_too_large`. Error frames
 omit input text. Oversized or unterminated input frames close the pipe.
 Discard the child on missing, malformed or out-of-sequence replies. A cancelled

@@ -5,7 +5,6 @@ mod contract;
 mod http;
 #[cfg(test)]
 mod live;
-mod wire;
 
 use serde_json::{Value, json};
 use std::env;
@@ -132,24 +131,20 @@ impl Server {
             };
         };
         let request = contract::prepare(&route, body, self.multilingual)?;
+        let projection = contract::Projection::new(&route, &request)?;
         let start = Instant::now();
-        let reply = self
-            .forward(request.clone())
-            .map_err(|err| match err.kind() {
-                io::ErrorKind::InvalidInput => (413, "frame too large"),
-                io::ErrorKind::TimedOut => (504, "inference timeout"),
-                _ => BUSY,
-            })?;
+        let reply = self.forward(request).map_err(|err| match err.kind() {
+            io::ErrorKind::InvalidInput => (413, "frame too large"),
+            io::ErrorKind::TimedOut => (504, "inference timeout"),
+            _ => BUSY,
+        })?;
         let elapsed = start.elapsed();
         match reply["error"].as_str() {
             Some("invalid_request") => Err(INVALID),
             Some("truncated") => Err((422, "truncated")),
             Some("response_too_large") => Err((422, "response too large")),
             Some(_) => Err(FAILED),
-            None => Ok((
-                contract::output(&route, &request, reply, self.strict)?,
-                Some(elapsed),
-            )),
+            None => Ok((projection.output(reply, self.strict)?, Some(elapsed))),
         }
     }
 
@@ -165,7 +160,7 @@ impl Server {
             *worker = Worker::spawn_interruptible(
                 &self.executable,
                 &self.arguments,
-                INFERENCE_LIMIT,
+                INFERENCE_LIMIT.saturating_sub(started.elapsed()),
                 self.shutdown.clone(),
             )
             .map_err(|error| match error.kind() {

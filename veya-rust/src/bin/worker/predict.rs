@@ -1,7 +1,7 @@
 //! Bounded typed inference. Keep option and question order on the wire, and
 //! associate batch output with the original index even when two models run.
 
-use super::{MAX_ID, Session, automatic, error_code, valid_language};
+use super::{Frame, Session, error_code, valid_language};
 use laya::{CallHooks, HookError};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
@@ -37,27 +37,35 @@ struct NoulLabels {
     positive: String,
 }
 
-// A derived struct also accepts a positional JSON array. Require explicit
-// outcome names so swapping the order cannot invert a Boolean decision.
-fn named_labels<'de, D: Deserializer<'de>>(input: D) -> Result<Option<NoulLabels>, D::Error> {
-    struct Named;
-    impl<'de> serde::de::Visitor<'de> for Named {
-        type Value = NoulLabels;
+// Derived structs and tagged enum variants also accept positional arrays.
+// Require names without going through Value, which would lose duplicate keys.
+fn object<'de, T: Deserialize<'de>, D: Deserializer<'de>>(input: D) -> Result<T, D::Error> {
+    struct Named<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Named<T> {
+        type Value = T;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("an object with false and true labels")
+            f.write_str("an object with named fields")
         }
 
-        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<NoulLabels, A::Error> {
-            NoulLabels::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
         }
     }
-    input.deserialize_map(Named).map(Some)
+    input.deserialize_map(Named(std::marker::PhantomData))
+}
+
+fn named_labels<'de, D: Deserializer<'de>>(input: D) -> Result<Option<NoulLabels>, D::Error> {
+    object(input).map(Some)
 }
 
 #[derive(Deserialize)]
+#[serde(transparent)]
+pub(super) struct Field(#[serde(deserialize_with = "object")] QuestionSpec);
+
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum Field {
+enum QuestionSpec {
     Choice {
         id: String,
         instructions: String,
@@ -89,9 +97,9 @@ fn questions(fields: Vec<Field>) -> Result<QuestionSet, &'static str> {
         return Err(INVALID);
     }
     let mut questions = QuestionSet::new();
-    for field in fields {
+    for Field(field) in fields {
         let (id, question) = match field {
-            Field::Choice {
+            QuestionSpec::Choice {
                 id,
                 instructions,
                 options,
@@ -105,7 +113,7 @@ fn questions(fields: Vec<Field>) -> Result<QuestionSet, &'static str> {
                     Question::choice(instructions, options).map_err(|_| INVALID)?,
                 )
             }
-            Field::Score {
+            QuestionSpec::Score {
                 id,
                 instructions,
                 levels,
@@ -118,7 +126,7 @@ fn questions(fields: Vec<Field>) -> Result<QuestionSet, &'static str> {
                     Question::score(instructions, levels).map_err(|_| INVALID)?,
                 )
             }
-            Field::Noul {
+            QuestionSpec::Noul {
                 id,
                 instructions,
                 if_false,
@@ -144,48 +152,6 @@ fn questions(fields: Vec<Field>) -> Result<QuestionSet, &'static str> {
     Ok(questions)
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-enum Request {
-    Predict {
-        id: u64,
-        state: String,
-        questions: Vec<Field>,
-        #[serde(default = "automatic")]
-        language: String,
-        #[serde(default, deserialize_with = "present")]
-        min_confidence: Option<f64>,
-    },
-    PredictBatch {
-        id: u64,
-        states: Vec<String>,
-        questions: Vec<Field>,
-        #[serde(default = "automatic")]
-        language: String,
-        #[serde(default, deserialize_with = "present")]
-        min_confidence: Option<f64>,
-        #[serde(default = "one")]
-        batch_size: usize,
-    },
-    PredictLong {
-        id: u64,
-        state: String,
-        questions: Vec<Field>,
-        #[serde(default = "automatic")]
-        language: String,
-        #[serde(default = "one")]
-        batch_size: usize,
-        #[serde(default, deserialize_with = "present")]
-        window: Option<usize>,
-        #[serde(default, deserialize_with = "present")]
-        stride: Option<usize>,
-    },
-}
-
-fn one() -> usize {
-    1
-}
-
 enum Job {
     Single(String, PredictOptions),
     Batch(Vec<String>, BatchOptions),
@@ -199,9 +165,9 @@ struct Plan {
     job: Job,
 }
 
-fn prepare(line: &[u8]) -> Result<Plan, &'static str> {
-    let (id, language, fields, job) = match serde_json::from_slice(line).map_err(|_| INVALID)? {
-        Request::Predict {
+fn prepare(frame: Frame) -> Result<Plan, &'static str> {
+    let (id, language, fields, job) = match frame {
+        Frame::Predict {
             id,
             language,
             state,
@@ -215,7 +181,7 @@ fn prepare(line: &[u8]) -> Result<Plan, &'static str> {
             }
             (id, language, questions, Job::Single(state, options))
         }
-        Request::PredictBatch {
+        Frame::PredictBatch {
             id,
             language,
             states,
@@ -236,7 +202,7 @@ fn prepare(line: &[u8]) -> Result<Plan, &'static str> {
             }
             (id, language, questions, Job::Batch(states, options))
         }
-        Request::PredictLong {
+        Frame::PredictLong {
             id,
             language,
             state,
@@ -270,8 +236,9 @@ fn prepare(line: &[u8]) -> Result<Plan, &'static str> {
             }
             (id, language, questions, Job::Long(state, options))
         }
+        Frame::Select(_) | Frame::Decide(_) | Frame::Clear { .. } => return Err(INVALID),
     };
-    if !(1..=MAX_ID).contains(&id) || !valid_language(&language) {
+    if !valid_language(&language) {
         return Err(INVALID);
     }
     Ok(Plan {
@@ -292,7 +259,9 @@ fn row(model: &str, result: &Prediction, scan: bool) -> Value {
                     .iter()
                     .map(|(key, score)| (key.clone(), Value::from(*score)))
                     .collect();
-                json!({"type":"choice", "choice":choice.choice, "probabilities":probabilities})
+                let mut fields = json!({"type":"choice", "choice":choice.choice});
+                fields["probabilities"] = Value::Object(probabilities);
+                fields
             }
             Answer::Score(score) => json!({
                 "type":"score", "score":score.score, "probabilities":score.probabilities
@@ -313,19 +282,24 @@ fn row(model: &str, result: &Prediction, scan: bool) -> Value {
         }
         answers.insert(id.to_owned(), fields);
     }
-    json!({"model":model, "input_tokens":result.usage().input_tokens, "answers":answers})
+    // Move finished JSON subtrees into their envelopes. Passing them back
+    // through json! would serialize every label and probability again.
+    let mut row = json!({"model":model, "input_tokens":result.usage().input_tokens});
+    row["answers"] = Value::Object(answers);
+    row
 }
 
-pub(super) fn run(session: &Session, line: &[u8]) -> Result<Value, &'static str> {
+pub(super) fn run(session: &Session, frame: Frame) -> Result<Value, &'static str> {
     let Plan {
         id,
         language,
         questions,
         job,
-    } = prepare(line)?;
+    } = prepare(frame)?;
+    let models = session.models()?;
     let mut response = match job {
         Job::Single(state, options) => {
-            let (model, engine) = session.model(&state, &language);
+            let (model, engine) = models.model(&state, &language);
             let result = engine
                 .predict_with_options(state, &questions, &options)
                 .map_err(error_code)?;
@@ -335,15 +309,15 @@ pub(super) fn run(session: &Session, line: &[u8]) -> Result<Value, &'static str>
             let mut rows = vec![Value::Null; states.len()];
             let (mut english, mut multilingual) = (Vec::new(), Vec::new());
             for (index, state) in states.into_iter().enumerate() {
-                let group = match session.model(&state, &language).0 {
+                let group = match models.model(&state, &language).0 {
                     "english" => &mut english,
                     _ => &mut multilingual,
                 };
                 group.push((index, Value::String(state)));
             }
             for (model, engine, group) in [
-                ("english", Some(&session.english), english),
-                ("multilingual", session.multilingual.as_ref(), multilingual),
+                ("english", Some(&models.english), english),
+                ("multilingual", models.multilingual.as_ref(), multilingual),
             ] {
                 if group.is_empty() {
                     continue;
@@ -357,10 +331,10 @@ pub(super) fn run(session: &Session, line: &[u8]) -> Result<Value, &'static str>
                     rows[index] = row(model, &result, false);
                 }
             }
-            json!({"rows":rows})
+            Value::Object(Map::from_iter([("rows".into(), Value::Array(rows))]))
         }
         Job::Long(state, options) => {
-            let (model, engine) = session.model(&state, &language);
+            let (model, engine) = models.model(&state, &language);
             let result = engine
                 .predict_long(state, &questions, &options)
                 .map_err(|error| {

@@ -66,15 +66,12 @@ pub(crate) struct Metrics {
     top_one: usize,
 }
 
-// Subtract the maximum before exponentiating, also for the CE itself.
-// Taking the log after softmax would turn a confidently wrong prediction
-// into infinity on underflow.
-fn softmax(logits: &[f64]) -> (Vec<f64>, f64) {
+fn softmax(logits: &[f64]) -> Vec<f64> {
     let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let mut p: Vec<_> = logits.iter().map(|x| (x - max).exp()).collect();
     let sum = p.iter().sum::<f64>();
     p.iter_mut().for_each(|x| *x /= sum);
-    (p, max + sum.ln())
+    p
 }
 
 fn winner(scores: &[f64]) -> usize {
@@ -86,13 +83,23 @@ pub(crate) fn evaluate(data: &[Sample], w: &[f32]) -> Result<Metrics> {
     let mut correct = 0;
     for row in data {
         let logits = row.logits(w, 0.);
-        let (_, normalizer) = softmax(&logits);
+        let best = winner(&logits);
+        let max = logits[best];
+        // Keep the normalizer in shifted coordinates. Adding a large common
+        // offset before subtracting each logit can round the entire loss away.
+        // The winning term contributes exactly one to the sum.
+        let log_sum = logits[..best]
+            .iter()
+            .chain(&logits[best + 1..])
+            .map(|x| (x - max).exp())
+            .sum::<f64>()
+            .ln_1p();
         ce += logits
             .iter()
             .zip(&row.target)
-            .map(|(&x, &y)| (normalizer - x) * y as f64)
+            .map(|(&x, &y)| ((max - x) + log_sum) * y as f64)
             .sum::<f64>();
-        if row.target[winner(&logits)] == row.target.iter().copied().fold(0., f32::max) {
+        if row.target[best] == row.target.iter().copied().fold(0., f32::max) {
             correct += 1;
         }
     }
@@ -142,7 +149,7 @@ fn rlcd(row: &Sample, logits: &[f64], rng: &mut StdRng, grad: &mut [f64]) {
             *x -= mean;
         }
         let noisy: Vec<_> = logits.iter().zip(&noise).map(|(l, n)| l + n).collect();
-        draws.push((proper_reward(&softmax(&noisy).0, row), noise));
+        draws.push((proper_reward(&softmax(&noisy), row), noise));
     }
     let mean = draws.iter().map(|x| x.0).sum::<f64>() / 4.;
     let std = (draws.iter().map(|x| (x.0 - mean).powi(2)).sum::<f64>() / 3.).sqrt();
@@ -158,7 +165,7 @@ fn gradient(data: &[Sample], weights: &[f32], mut rng: Option<&mut StdRng>) -> V
     let mut gradient = vec![0.; weights.len()];
     for row in data {
         let logits = row.logits(weights, 0.);
-        let mut deltas = softmax(&logits).0;
+        let mut deltas = softmax(&logits);
         for (d, &y) in deltas.iter_mut().zip(&row.target) {
             *d -= y as f64;
         }
@@ -402,8 +409,35 @@ mod tests {
     }
 
     #[test]
+    fn loss_preserves_ties_and_margins_under_large_common_offsets() {
+        let rows = [Sample {
+            features: vec![1., 0., 1., 1.],
+            target: vec![0.25, 0.75],
+            qtype: 2,
+        }];
+        let loss = |offset, margin| evaluate(&rows, &[offset, margin]).unwrap().cross_entropy;
+        for sign in [-1., 1.] {
+            let tied = loss(sign * f32::MAX, 0.);
+            assert!((tied - std::f64::consts::LN_2).abs() < 1e-12);
+            // A one-unit margin is still exactly representable at this offset.
+            let shifted = loss(sign * 2f32.powi(51), 1.);
+            assert!((shifted - (0.25 + (-1f64).exp().ln_1p())).abs() < 1e-12);
+        }
+    }
+
+    #[test]
     fn loss_stays_finite_for_extreme_logits() {
         let m = evaluate(&[fixture()], &[1000., -1000.]).unwrap();
         assert!(m.cross_entropy.is_finite() && m.cross_entropy > 500.);
+        let rows = [Sample {
+            features: vec![f32::MAX, -f32::MAX],
+            target: vec![1., 0.],
+            qtype: 2,
+        }];
+        let nearly_certain = evaluate(&rows, &[20. / f32::MAX]).unwrap().cross_entropy;
+        assert!(nearly_certain > 0. && nearly_certain < f64::EPSILON);
+        assert_eq!(evaluate(&rows, &[f32::MAX]).unwrap().cross_entropy, 0.);
+        let wrong = evaluate(&rows, &[-f32::MAX]).unwrap().cross_entropy;
+        assert_eq!(wrong, 2. * f64::from(f32::MAX).powi(2));
     }
 }

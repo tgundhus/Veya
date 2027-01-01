@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use laya::{Answer, LayaConfig, LayaError, LayaResult, Question, QuestionSet};
 use serde::Serialize;
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
 use crate::prediction::{abstains, checked_choice, probability, truncated};
 use crate::{Error, InputLimit};
@@ -69,6 +70,32 @@ pub struct PreparedChoice {
     reversed: Vec<QuestionSet>,
 }
 
+fn needs_normalization(text: &str) -> bool {
+    !text.is_ascii() && is_nfc_quick(text.chars()) != IsNormalized::Yes
+}
+
+// Distinct NFC labels cannot render alike unless a label includes the
+// separator. Do not render or copy the common case of simple identifiers.
+pub(crate) fn needs_render_check(label: &str) -> bool {
+    label.contains(": ") || needs_normalization(label)
+}
+
+pub(crate) fn check_option_texts(texts: impl IntoIterator<Item = String>) -> Result<(), Error> {
+    let texts = texts.into_iter();
+    let mut seen = HashSet::with_capacity(texts.size_hint().0);
+    for text in texts {
+        let key = if needs_normalization(&text) {
+            text.nfc().collect()
+        } else {
+            text
+        };
+        if !seen.insert(key) {
+            return Err(Error::InvalidChoice("option texts must be distinct"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_catalog(
     options: &[(&str, &str)],
     fallback: Option<(&str, &str)>,
@@ -77,31 +104,27 @@ pub(crate) fn check_catalog(
         return Err(Error::InvalidChoice("provide a nonempty catalog"));
     }
     let candidates = options.iter().copied().chain(fallback);
-    let mut labels = HashSet::with_capacity(options.len());
-    let mut contains_separator = false;
+    let mut labels = HashSet::with_capacity(options.len() + usize::from(fallback.is_some()));
+    let mut check_text = false;
     for (label, _) in candidates.clone() {
         if label.trim().is_empty() || !labels.insert(label) {
             return Err(Error::InvalidChoice(
                 "labels must be nonblank, unique and distinct from the fallback",
             ));
         }
-        contains_separator |= label.contains(": ");
+        check_text = check_text || needs_render_check(label);
     }
     // Laya renders a described option as "label: description". Different labels
     // can render identically across groups where per-question checks cannot see
     // the collision. Simple labels are unambiguous and need no string copies.
-    if contains_separator {
-        let mut rendered = HashSet::with_capacity(labels.len());
-        for (label, description) in candidates {
-            let text = if description.is_empty() {
+    if check_text {
+        check_option_texts(candidates.map(|(label, description)| {
+            if description.is_empty() {
                 label.to_owned()
             } else {
                 format!("{label}: {description}")
-            };
-            if !rendered.insert(text) {
-                return Err(Error::InvalidChoice("option texts must be distinct"));
             }
-        }
+        }))?;
     }
     Ok(())
 }
@@ -122,25 +145,39 @@ impl ChoicePolicy {
             options,
             Some((&self.fallback_label, &self.fallback_description)),
         )?;
-        let mut options = options.to_vec();
-        if self.canonical_order {
-            options.sort_unstable_by_key(|pair| pair.0);
-        }
-        let build = |group: &[(&str, &str)]| {
-            let question = Question::choice(instructions, group.iter().copied())?;
-            QuestionSet::new().with(ID, question)
+        let mut sorted;
+        let options = if self.canonical_order && !options.is_sorted_by_key(|pair| pair.0) {
+            sorted = options.to_vec();
+            sorted.sort_unstable_by_key(|pair| pair.0);
+            &sorted[..]
+        } else {
+            options
         };
-        let mut first = Vec::new();
-        let mut reversed = Vec::new();
+        fn build<'a>(
+            instructions: &str,
+            order: impl Iterator<Item = (&'a str, &'a str)>,
+        ) -> Result<QuestionSet, LayaError> {
+            QuestionSet::new().with(ID, Question::choice(instructions, order)?)
+        }
+        let fallback = (
+            self.fallback_label.as_str(),
+            self.fallback_description.as_str(),
+        );
+        let groups = options.len().div_ceil(self.group_size);
+        let mut first = Vec::with_capacity(groups);
+        let mut reversed = Vec::with_capacity(if self.verify_order { groups } else { 0 });
         for group in options.chunks(self.group_size) {
-            let mut order = group.to_vec();
-            order.push((&self.fallback_label, &self.fallback_description));
-            first.push(build(&order)?);
+            first.push(build(
+                instructions,
+                group.iter().copied().chain([fallback]),
+            )?);
             if self.verify_order {
                 // For a singleton the only other presentation swaps it with the fallback.
-                let count = if group.len() == 1 { 2 } else { group.len() };
-                order[..count].reverse();
-                reversed.push(build(&order)?);
+                reversed.push(if let [only] = group {
+                    build(instructions, [fallback, *only].into_iter())?
+                } else {
+                    build(instructions, group.iter().rev().copied().chain([fallback]))?
+                });
             }
         }
         Ok(PreparedChoice {

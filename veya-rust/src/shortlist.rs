@@ -1,6 +1,7 @@
 //! Narrow large choice catalogs before model inference. Scores from a reduced
 //! question apply only to the retained labels. Use a separate action policy.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -11,8 +12,9 @@ pub use laya::{
 use laya::{LayaError, LayaPredictor};
 use serde::Serialize;
 use serde_json::Value;
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
-use crate::selection::check_catalog;
+use crate::selection::{check_catalog, check_option_texts, needs_render_check};
 use crate::{Engine, Error, Prediction, QuestionSet};
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -31,10 +33,27 @@ pub struct Tournament {
     pub rounds: usize,
 }
 
-fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+fn words(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
-        .map(str::to_lowercase)
+        .map(|word| {
+            if word.is_ascii() && !word.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Borrowed(word)
+            } else {
+                Cow::Owned(word.to_lowercase())
+            }
+        })
+}
+
+fn add_words<'a>(out: &mut impl Extend<Cow<'a, str>>, text: &'a str) {
+    // Compose before splitting so a combining mark cannot divide a name.
+    // Keep caller labels unchanged and borrow words on the common path.
+    if text.is_ascii() || is_nfc_quick(text.chars()) == IsNormalized::Yes {
+        out.extend(words(text));
+    } else {
+        let normalized = text.nfc().collect::<String>();
+        out.extend(words(&normalized).map(|word| Cow::Owned(word.into_owned())));
+    }
 }
 
 /// Rank by the cosine of binary word vectors. This deterministic local fallback
@@ -60,25 +79,60 @@ pub fn shortlist_choice(
             passthrough: true,
         });
     }
-    let query: HashSet<_> = words(state).chain(words(instructions)).collect();
+    let mut query = HashSet::new();
+    add_words(&mut query, state);
+    add_words(&mut query, instructions);
+    if query.is_empty() {
+        return Ok(Shortlist {
+            labels: options[..k]
+                .iter()
+                .map(|&(label, _)| label.to_owned())
+                .collect(),
+            scores: Some(vec![0.0; k]),
+            n,
+            k,
+            passthrough: false,
+        });
+    }
+    // Reuse storage for each small option, keeping repeated terms binary.
+    let mut terms = Vec::new();
     let mut scores: Vec<_> = options
         .iter()
-        .map(|&(label, description)| {
-            let terms: HashSet<_> = words(label).chain(words(description)).collect();
-            let norm = (terms.len() as f64 * query.len() as f64).sqrt();
-            let similarity = if norm == 0.0 {
-                0.0
+        .enumerate()
+        .map(|(index, &(label, description))| {
+            terms.clear();
+            add_words(&mut terms, label);
+            add_words(&mut terms, description);
+            // For short requests, a miss needs no sort or denominator.
+            // Count matching query terms only once even in a repeated label.
+            let sparse = if query.len() <= 2 {
+                let hits = query.iter().filter(|word| terms.contains(word)).count();
+                if hits == 0 {
+                    return (index, 0.0);
+                }
+                Some(hits)
             } else {
-                terms.intersection(&query).count() as f64 / norm
+                None
             };
-            (label, similarity)
+            terms.sort_unstable();
+            terms.dedup();
+            // Rank squared cosines before rounding the square root. The
+            // query length is common to every option and empty sets score 0.
+            let overlap = sparse
+                .unwrap_or_else(|| terms.iter().filter(|word| query.contains(*word)).count())
+                as f64;
+            (index, overlap * overlap / terms.len().max(1) as f64)
         })
         .collect();
-    scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+    // Include the caller's index so even a tie spanning the cutoff is stable.
+    let rank = |a: &(usize, f64), b: &(usize, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    scores.select_nth_unstable_by(k, rank);
+    scores[..k].sort_unstable_by(rank);
+    let query_len = query.len() as f64;
     let (labels, scores) = scores
         .into_iter()
         .take(k)
-        .map(|(label, score)| (label.to_owned(), score))
+        .map(|(index, score)| (options[index].0.to_owned(), (score / query_len).sqrt()))
         .unzip();
     Ok(Shortlist {
         labels,
@@ -163,8 +217,22 @@ impl LayaPredictor for Checked<'_> {
 impl Engine {
     fn checked_rounds(
         &self,
+        questions: &QuestionSet,
         run: impl FnOnce(&dyn LayaPredictor) -> laya::Result<Prediction>,
     ) -> Result<Prediction, Error> {
+        // A reduction can discard a colliding option before the engine ever
+        // sees both. Check each original catalog using Laya's exact rendering.
+        for (_, question) in questions.iter() {
+            let Some(choice) = question.as_choice() else {
+                continue;
+            };
+            if choice.labels().any(|label| label.trim().is_empty()) {
+                return Err(Error::InvalidChoice("labels must be nonblank"));
+            }
+            if choice.labels().any(needs_render_check) {
+                check_option_texts(laya::SequenceBuilder::render_options(question))?;
+            }
+        }
         let predictor = Checked {
             engine: self,
             error: OnceLock::new(),
@@ -183,8 +251,30 @@ impl Engine {
         embed: impl Fn(&[String]) -> laya::Result<Vec<Vec<f64>>>,
         k: usize,
     ) -> Result<Prediction, Error> {
-        self.checked_rounds(|predictor| {
-            LayaShortlist::predict(predictor, state, questions, embed, k)
+        if k == 0 {
+            return Err(Error::InvalidInput);
+        }
+        self.checked_rounds(questions, |predictor| {
+            let scaled = |texts: &[String]| {
+                let mut rows = embed(texts)?;
+                for row in &mut rows {
+                    // Leave ordinary inputs untouched. Outside this range,
+                    // rescale before Laya squares and sums the components.
+                    // Non-finite entries are zeroed by Laya as usual.
+                    let peak = row
+                        .iter()
+                        .filter(|v| v.is_finite())
+                        .map(|v| v.abs())
+                        .fold(0.0, f64::max);
+                    if peak > 0.0 && !(1e-140..=1e140).contains(&peak) {
+                        for value in row {
+                            *value /= peak;
+                        }
+                    }
+                }
+                Ok(rows)
+            };
+            LayaShortlist::predict(predictor, state, questions, scaled, k)
         })
     }
 
@@ -196,7 +286,10 @@ impl Engine {
         questions: &QuestionSet,
         group_size: usize,
     ) -> Result<Prediction, Error> {
-        self.checked_rounds(|predictor| {
+        if group_size < 2 {
+            return Err(Error::InvalidInput);
+        }
+        self.checked_rounds(questions, |predictor| {
             LayaShortlist::predict_tournament(predictor, state, questions, group_size)
         })
     }

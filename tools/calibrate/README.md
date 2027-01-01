@@ -32,6 +32,7 @@ right padding. The example below has two valid choices.
 
 - `qtype` accepts `choice`, `score` and `noul` or numeric identifiers 0, 1 and 2.
   Legacy arrays of the form `[qtype, logits, target, k]` also work.
+  A `noul` row must have exactly two options after trimming padding.
 - `--config` reads the checkpoint's `rl_agent_config.json`. Temperatures must be
   positive finite numbers. Numeric strings from older exports are accepted.
 - `--input` supplies the rows to fit. `--output` must be a new file in an
@@ -41,9 +42,14 @@ right padding. The example below has two valid choices.
   `--config` and `--eval` to measure an existing configuration without writes.
 
 The fitter minimizes cross entropy by bisection on inverse temperature in the
-runtime's temperature interval of 0.5 to 5. A type needs at least 10 records.
+runtime's temperature interval of 0.5 to 5. A type needs at least 10 informative
+records. A row is informative when at least two unpadded logits differ.
+Singleton and equal-logit rows still count toward evaluation and the fit
+report's `n` and `n_by_bucket`. The report also gives `n_informative` and
+`n_informative_by_bucket` for the rows that count toward the fitting thresholds.
+
 After fitting a type, its old option-count overrides are cleared. Only buckets
-with at least 2,000 records receive new overrides. Other types retain their
+with at least 2,000 informative records receive new overrides. Other types retain their
 existing numeric values, including those outside the runtime interval. Evaluation
 applies the interval without changing those settings. Fitting fails if no type qualifies.
 

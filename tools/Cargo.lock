@@ -1245,6 +1245,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -1274,7 +1275,6 @@ version = "0.1.0"
 dependencies = [
  "ctrlc",
  "httparse",
- "serde",
  "serde_json",
  "subtle",
  "veya-worker-io",
@@ -1297,6 +1297,7 @@ dependencies = [
 name = "veya-worker-io"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "serde_json",
 ]
 

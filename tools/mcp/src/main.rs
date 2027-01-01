@@ -101,14 +101,22 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
 }
 
 fn tool_response(result: tools::Result<Value>) -> Value {
-    match result {
-        Ok(data) if data.to_string().len() <= MAX_RESULT => json!({
-            "content":[{"type":"text","text":data.to_string()}],"structuredContent":data,"isError":false
-        }),
-        other => {
-            json!({"content":[{"type":"text","text":other.err().unwrap_or("response_too_large")}],"isError":true})
+    let reason = match result {
+        Ok(data) => {
+            let text = data.to_string();
+            if text.len() <= MAX_RESULT {
+                let mut result = json!({
+                    "content":[{"type":"text","text":null}],"structuredContent":null,"isError":false
+                });
+                result["content"][0]["text"] = Value::String(text);
+                result["structuredContent"] = data;
+                return result;
+            }
+            "response_too_large"
         }
-    }
+        Err(reason) => reason,
+    };
+    json!({"content":[{"type":"text","text":reason}],"isError":true})
 }
 
 fn respond(phase: &mut Phase, request: Value, local: &mut Local) -> Option<Value> {
@@ -181,7 +189,9 @@ fn respond(phase: &mut Phase, request: Value, local: &mut Local) -> Option<Value
         }
         _ => return Some(error(id, -32601, "Method not found")),
     };
-    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+    let mut response = json!({"jsonrpc":"2.0","id":id,"result":null});
+    response["result"] = result;
+    Some(response)
 }
 
 fn serve(mut input: impl BufRead, mut output: impl Write, mut local: Local) -> io::Result<()> {
@@ -199,7 +209,7 @@ fn serve(mut input: impl BufRead, mut output: impl Write, mut local: Local) -> i
         if buf.pop() != Some(b'\n') {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid frame"));
         }
-        let reply = match serde_json::from_slice(&buf) {
+        let reply = match veya_worker_io::wire::parse(&buf) {
             Ok(req) => respond(&mut phase, req, &mut local),
             Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
         };

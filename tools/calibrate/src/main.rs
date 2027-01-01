@@ -92,7 +92,7 @@ fn run() -> Result<()> {
         let data = rows(&path)?;
         report["fit"] = calibrated.refit(&data);
         if report["fit"]["fitted_types"] == json!([]) {
-            return Err("need at least ten calibration rows of one type".into());
+            return Err("need at least ten rows of one type with unequal unpadded logits".into());
         }
         calibrated.apply(&mut config);
     }

@@ -184,6 +184,55 @@ fn canonical_groups_and_singleton_reverse() {
 }
 
 #[test]
+fn grouping_preserves_borrowed_order_and_moves_only_singleton_fallbacks() {
+    for (canonical_order, labels_in) in [
+        (false, ["c", "a", "b", "e", "d"]),
+        (true, ["a", "b", "c", "d", "e"]),
+    ] {
+        let policy = ChoicePolicy {
+            group_size: 2,
+            canonical_order,
+            fallback_label: "skip".into(),
+            ..Default::default()
+        };
+        let p = policy
+            .prepare("?", &labels_in.map(|label| (label, "")))
+            .unwrap();
+        assert_eq!((p.first.len(), p.reversed.len()), (3, 3));
+        for (i, pair) in labels_in.as_chunks::<2>().0.iter().enumerate() {
+            assert_eq!(labels(&p.first[i]), [pair[0], pair[1], "skip"]);
+            assert_eq!(labels(&p.reversed[i]), [pair[1], pair[0], "skip"]);
+        }
+        assert_eq!(labels(&p.first[2]), [labels_in[4], "skip"]);
+        assert_eq!(labels(&p.reversed[2]), ["skip", labels_in[4]]);
+    }
+}
+
+#[test]
+fn canonical_text_collisions_include_the_fallback_across_groups() {
+    let policy = ChoicePolicy {
+        group_size: 1,
+        fallback_label: "annen".into(),
+        fallback_description: "Ås".into(),
+        ..Default::default()
+    };
+    for catalog in [
+        vec![("Ås", ""), ("A\u{30a}s", "")],
+        vec![("owner", "Ås"), ("owner: A\u{30a}s", "")],
+        vec![("annen: A\u{30a}s", "")],
+    ] {
+        assert!(matches!(
+            policy.prepare("?", &catalog),
+            Err(Error::InvalidChoice(_))
+        ));
+    }
+    let p = policy
+        .prepare("?", &[("Ås", "west"), ("A\u{30a}s", "east")])
+        .unwrap();
+    assert_eq!(labels(&p.first[0]), ["A\u{30a}s", "annen"]);
+}
+
+#[test]
 fn rendered_collisions_are_rejected_before_grouping() {
     let policy = ChoicePolicy {
         group_size: 1,

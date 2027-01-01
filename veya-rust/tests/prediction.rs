@@ -242,6 +242,8 @@ fn real_english_export() -> Result<(), Error> {
     assert!(engine.decide_batch(&states[..1], &schema, &batch_options)?[0]["priority"].is_null());
     check_replayed_threshold(&engine, &states[0])?;
     check_single_row_hooks(&engine)?;
+    check_isolated_inputs_and_projection(&engine)?;
+    check_unhooked_prediction(&engine)?;
 
     assert!(
         engine
@@ -276,6 +278,88 @@ fn real_english_export() -> Result<(), Error> {
     let scan = engine.predict_long(long, &single, &LongOptions::new().batch_size(1))?;
     assert!(scan.scan_usage().unwrap().windows > 1);
     assert!(scan["topic"].window().is_some());
+
+    // A normal prediction must never cite source offsets from an earlier scan.
+    let previous = scan.clone();
+    let replay = CallHooks::new().on_predict_start(move |ctx| ctx.skip(vec![previous.clone()]));
+    let options = PredictOptions::new().hooks(replay.clone());
+    let batch = BatchOptions::new().hooks(replay);
+    assert!(matches!(
+        engine.predict_with_options("short", &single, &options),
+        Err(Error::InvalidOutput)
+    ));
+    assert!(matches!(
+        engine.predict_independent("short", &single, &options),
+        Err(Error::InvalidOutput)
+    ));
+    assert!(matches!(
+        engine.predict_batch(&[json!("short")], &single, &batch),
+        Err(Error::InvalidOutput)
+    ));
+    let schema = json!({"properties":{"topic":{"enum":["payment","delivery"]}}});
+    assert!(matches!(
+        engine.decide_independent("short", &schema, &options),
+        Err(Error::InvalidOutput)
+    ));
+
+    // A cached document cannot attribute its result to a window from a
+    // previous scan. This call read no windows at all.
+    let replay = CallHooks::new().on_predict_start(move |ctx| ctx.skip(vec![scan.clone()]));
+    let cached = engine.predict_long("billing", &single, &LongOptions::new().hooks(replay));
+
+    // Drop just one row's diagnostics. The final aggregate still has usage
+    // from other windows and cannot prove that every row was checked.
+    let incomplete = CallHooks::new().on_predict_end(|ctx| {
+        let rows = ctx.results.as_mut().unwrap();
+        assert!(rows.len() > 1);
+        rows[0] = veya_core::Prediction::new(
+            "replacement",
+            vec!["topic".into()],
+            [("topic".to_owned(), rows[0]["topic"].clone())].into(),
+            laya::Usage::default(),
+        );
+        Ok(())
+    });
+    let partial = engine.predict_long(
+        "billing ".repeat(70),
+        &single,
+        &LongOptions::new().window(32).stride(16).hooks(incomplete),
+    );
+    assert!(matches!(cached, Err(Error::InvalidOutput)), "stale window");
+    assert!(
+        matches!(partial, Err(Error::InvalidOutput)),
+        "missing row usage"
+    );
+
+    let ungated = engine.predict("billing", &single)?;
+    let gated = engine.predict_with_options(
+        "billing",
+        &single,
+        &PredictOptions::new().min_confidence(MinConfidence::scalar(1.0)?),
+    )?;
+    for stale in [false, true] {
+        let first = ungated.clone();
+        let last = gated.clone();
+        let hook = CallHooks::new().on_predict_end(move |ctx| {
+            let rows = ctx.results.as_mut().unwrap();
+            assert!(rows.len() > 1);
+            rows.fill(first.clone());
+            if stale {
+                *rows.last_mut().unwrap() = last.clone();
+            }
+            Ok(())
+        });
+        let result = engine.predict_long(
+            "billing ".repeat(70),
+            &single,
+            &LongOptions::new().window(32).stride(16).hooks(hook),
+        );
+        if stale {
+            assert!(matches!(result, Err(Error::InvalidOutput)));
+        } else {
+            assert!(result?.scan_usage().unwrap().windows > 1);
+        }
+    }
     Ok(())
 }
 
@@ -311,6 +395,10 @@ fn check_single_row_hooks(engine: &Engine) -> Result<(), Error> {
     let state = "Please help urgently.";
     let current = engine.predict(state, &questions)?;
     let unrelated = engine.predict("This can wait.", &questions)?;
+    let cached = current.clone();
+    let hooks = CallHooks::new().on_predict_start(move |ctx| ctx.skip(vec![cached.clone()]));
+    let scan = engine.predict_long(state, &questions, &LongOptions::new().hooks(hooks))?;
+    assert_eq!(scan.scan_usage().unwrap().windows, 0);
     for extra in [false, true] {
         let cached = current.clone();
         let other = unrelated.clone();
@@ -325,6 +413,10 @@ fn check_single_row_hooks(engine: &Engine) -> Result<(), Error> {
                 }
                 Ok(())
             });
+        assert!(matches!(
+            engine.predict_long(state, &questions, &LongOptions::new().hooks(hooks.clone())),
+            Err(Error::InvalidOutput)
+        ));
         let options = PredictOptions::new().hooks(hooks);
         assert!(matches!(
             engine.predict_with_options(state, &questions, &options),
@@ -342,6 +434,79 @@ fn check_single_row_hooks(engine: &Engine) -> Result<(), Error> {
             engine.decide_independent(state, &schema, &options),
             Err(Error::InvalidOutput)
         ));
+    }
+    Ok(())
+}
+
+fn check_unhooked_prediction(engine: &Engine) -> Result<(), Error> {
+    let questions = QuestionSet::new().with(
+        "team",
+        Question::choice_labels("Topic?", ["billing", "delivery"])?,
+    )?;
+    let state = json!({"request":"Where is my package?"});
+    let options = PredictOptions::new()
+        .lang("en")
+        .min_confidence(MinConfidence::scalar(1.0)?);
+    let direct = engine.predict_with_options(state.clone(), &questions, &options)?;
+    let observed = engine.predict_with_options(
+        state.clone(),
+        &questions,
+        &options.hooks(CallHooks::new().on_predict_end(|_| Ok(()))),
+    )?;
+    assert_eq!(direct.usage(), observed.usage());
+    assert_eq!(direct.state_usage(), observed.state_usage());
+    assert_eq!(
+        direct["team"].as_choice().unwrap().probabilities,
+        observed["team"].as_choice().unwrap().probabilities
+    );
+    assert_eq!(
+        direct["team"].low_confidence(),
+        observed["team"].low_confidence()
+    );
+    assert_eq!(direct["team"].abstention_threshold(), Some(1.0));
+    assert!(engine.predict(state, &QuestionSet::new())?.is_empty());
+    Ok(())
+}
+
+fn check_isolated_inputs_and_projection(engine: &Engine) -> Result<(), Error> {
+    let schema = json!({
+        "properties":{
+            "urgent":{"type":"boolean"},
+            "team":{"enum":["support", "billing", "delivery"]},
+            "rank":{"type":"integer","minimum":5,"maximum":8}
+        }
+    });
+    let questions = laya::questions_from_json_schema(&schema)?;
+    let state = json!({"request":["My delivery is late."]});
+    let gate = MinConfidence::map([("noul:2", 0.0), ("choice:3-5", 1.0), ("default", 0.0)])?;
+    let options = PredictOptions::new().min_confidence(gate);
+    let original = state.clone();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let record = observed.clone();
+    let hook = CallHooks::new().on_predict_start(move |ctx| {
+        record.lock().unwrap().push(ctx.states[0].take());
+        ctx.states[0] = json!("Please check my bill.");
+        Ok(())
+    });
+    let answers = engine.predict_independent(
+        state.clone(),
+        &questions,
+        &options.clone().hooks(hook.clone()),
+    )?;
+    assert_eq!(*observed.lock().unwrap(), vec![original.clone(); 3]);
+    let fields = engine.decide_independent(state, &schema, &options.clone().hooks(hook))?;
+    assert_eq!(*observed.lock().unwrap(), vec![original; 6]);
+    assert!(fields.keys().map(String::as_str).eq(questions.ids()));
+    for ((id, property), answer) in schema["properties"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .zip(answers)
+    {
+        assert_eq!(answer.ids(), [id.as_str()]);
+        let single = json!({"properties":{(id): property}});
+        let alone = engine.decide_with_options("Please check my bill.", &single, &options)?;
+        assert_eq!(fields[id], alone[id]);
     }
     Ok(())
 }

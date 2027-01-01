@@ -171,6 +171,9 @@ fn narrow(body: &mut Value, shortlist: bool, call: &mut Call<'_>) -> Result<Valu
             metadata[id] = json!(info);
             info.labels
         } else {
+            // The round callback must return a core error. Keep invoke's public
+            // error code separate from malformed winners or an invalid catalog.
+            let mut failure = "tournament_failed";
             let info = tournament(&options, limit, |groups| {
                 let mut selected = Vec::new();
                 for chunk in groups.chunks(32) {
@@ -188,7 +191,10 @@ fn narrow(body: &mut Value, shortlist: bool, call: &mut Call<'_>) -> Result<Valu
                         "op":"predict", "state":state,
                         "language":language, "questions":qs
                     });
-                    let out = invoke(call, request).map_err(|_| Error::InvalidOutput)?;
+                    let out = invoke(call, request).map_err(|code| {
+                        failure = code;
+                        Error::InvalidOutput
+                    })?;
                     for i in 0..chunk.len() {
                         let label = out["answers"][i.to_string()]["choice"]
                             .as_str()
@@ -198,7 +204,10 @@ fn narrow(body: &mut Value, shortlist: bool, call: &mut Call<'_>) -> Result<Valu
                 }
                 Ok(selected)
             })
-            .map_err(|_| "tournament_failed")?;
+            .map_err(|err| match err {
+                Error::InvalidChoice(_) => "invalid_options",
+                _ => failure,
+            })?;
             metadata[id] = json!(info);
             info.labels
         };
@@ -236,6 +245,33 @@ fn collect(rows: Vec<Value>, routes: bool) -> Value {
     json!({(key):rows,"model_counts":counts})
 }
 
+// Validate normalized worker controls and count all pairs before the first call.
+fn batch_pairs(body: &Value, shared: bool, previous: usize) -> Result<usize> {
+    let states = if shared {
+        body["states"].as_array().ok_or("invalid_states")?.len()
+    } else {
+        1
+    };
+    for (key, value) in body.as_object().unwrap() {
+        match key.as_str() {
+            "questions" | "language" => (),
+            "min_confidence" if value.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)) => (),
+            "states" | "batch_size" if shared => (),
+            "state" if !shared => (),
+            _ => return Err("invalid_request"),
+        }
+    }
+    let count = body["questions"]
+        .as_array()
+        .ok_or("invalid_questions")?
+        .len();
+    let pairs = previous + states * count;
+    if !(1..=16).contains(&states) || !(1..=32).contains(&count) || pairs > 64 {
+        return Err("invalid_batch_size");
+    }
+    Ok(pairs)
+}
+
 fn many(body: &mut Value, routes: bool, multilingual: bool, call: &mut Call<'_>) -> Result<Value> {
     let Some(Value::Array(items)) = body.as_object_mut().unwrap().remove("requests") else {
         return Err("invalid_requests");
@@ -244,9 +280,6 @@ fn many(body: &mut Value, routes: bool, multilingual: bool, call: &mut Call<'_>)
         return Err("invalid_batch_size");
     }
     let options = body.as_object_mut().unwrap();
-    if !routes {
-        integer_from_batch(options)?
-    }
     let mut prepared = Vec::new();
     let mut pairs = 0;
     for mut item in items {
@@ -261,14 +294,7 @@ fn many(body: &mut Value, routes: bool, multilingual: bool, call: &mut Call<'_>)
         }
         normalize(&mut item, multilingual)?;
         if !routes {
-            let count = item["questions"]
-                .as_array()
-                .ok_or("invalid_questions")?
-                .len();
-            pairs += count;
-            if !(1..=32).contains(&count) || pairs > 64 {
-                return Err("invalid_batch_size");
-            }
+            pairs = batch_pairs(&item, false, pairs)?;
         }
         prepared.push(item);
     }
@@ -284,15 +310,6 @@ fn many(body: &mut Value, routes: bool, multilingual: bool, call: &mut Call<'_>)
         }
     }
     Ok(collect(rows, routes))
-}
-
-fn integer_from_batch(options: &mut Map<String, Value>) -> Result<()> {
-    if let Some(limit) = options.remove("batch_size")
-        && !matches!(limit.as_u64(), Some(0..=16))
-    {
-        return Err("invalid_batch_size");
-    }
-    Ok(())
 }
 
 pub fn run(
@@ -320,11 +337,19 @@ pub fn run(
             };
         }
         "veya_route_batch" => return many(&mut args, true, multilingual, call),
-        "veya_predict_batch" if obj.contains_key("requests") => {
-            if obj.contains_key("states") || obj.contains_key("questions") {
-                return Err("conflicting_controls");
+        "veya_predict_batch" => {
+            if let Some(limit) = obj.get("batch_size")
+                && !matches!(limit.as_u64(), Some(1..=16))
+            {
+                return Err("invalid_batch_size");
             }
-            return many(&mut args, false, multilingual, call);
+            if obj.contains_key("requests") {
+                if obj.contains_key("states") || obj.contains_key("questions") {
+                    return Err("conflicting_controls");
+                }
+                obj.remove("batch_size");
+                return many(&mut args, false, multilingual, call);
+            }
         }
         "veya_preset" => {
             if obj.contains_key("questions") {
@@ -357,7 +382,10 @@ pub fn run(
         "veya_select" => "select",
         "veya_decide" => "decide",
         "veya_predict" | "veya_shortlist" | "veya_tournament" | "veya_preset" => "predict",
-        "veya_predict_batch" => "predict_batch",
+        "veya_predict_batch" => {
+            batch_pairs(&args, true, 0)?;
+            "predict_batch"
+        }
         "veya_predict_long" => "predict_long",
         _ => return Err("invalid_arguments"),
     };

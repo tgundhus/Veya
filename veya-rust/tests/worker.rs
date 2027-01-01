@@ -6,6 +6,80 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+#[test]
+fn one_shot_reports_bad_requests_before_trying_to_load_a_model() {
+    let missing = std::env::current_exe().unwrap().join("missing");
+    let invoke = |op: &str, request: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_veya-worker"))
+            .args([op, "--model"])
+            .arg(&missing)
+            .arg("--runtime")
+            .arg(&missing)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(request.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    for (op, request, id) in [
+        (
+            "select",
+            r#"{"state":"x","state":"y","instructions":"?","options":[["a","A"]]}"#,
+            1,
+        ),
+        (
+            "select",
+            r#"{"state":"x","instructions":"?","options":[["other","A"]]}"#,
+            1,
+        ),
+        (
+            "select",
+            r#"{"id":23,"state":"Ås","instructions":"?","options":[["Ås",""],["A\u030as",""]]}"#,
+            23,
+        ),
+        ("predict", r#"{"id":17,"state":"x","questions":[]}"#, 17),
+        (
+            "predict",
+            r#"{"state":"x","unknown":42,"questions":[{"type":"noul","id":"a","instructions":"?"}]}"#,
+            1,
+        ),
+        (
+            "predict-batch",
+            r#"{"states":[],"questions":[{"type":"noul","id":"a","instructions":"?"}]}"#,
+            1,
+        ),
+        (
+            "predict-long",
+            r#"{"state":"x","window":1,"questions":[{"type":"noul","id":"a","instructions":"?"}]}"#,
+            1,
+        ),
+        (
+            "decide",
+            r#"{"state":"x","schema":{"type":"object","properties":{"field":{"type":"string"}}}}"#,
+            1,
+        ),
+    ] {
+        let output = invoke(op, request);
+        assert_eq!(output.status.code(), Some(2), "{request}");
+        assert!(output.stderr.is_empty());
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply, json!({"id":id,"error":"invalid_request"}));
+    }
+    let valid = invoke(
+        "select",
+        r#"{"state":"x","instructions":"?","options":[["a","A"]]}"#,
+    );
+    assert_eq!(valid.status.code(), Some(3));
+    assert!(valid.stdout.is_empty());
+}
+
 fn check_predictions(exchange: &mut impl FnMut(&Value) -> Value) {
     let case: Value = serde_json::from_str(include_str!("fixtures/noul.json")).unwrap();
     let mut request =
@@ -65,6 +139,21 @@ fn check_predictions(exchange: &mut impl FnMut(&Value) -> Value) {
     assert_eq!(batch["id"], 10);
     assert_eq!(batch["rows"][0]["answers"]["team"]["choice"], "payment");
     assert_eq!(batch["rows"][1], single);
+    let labels = ["betale nå", "konto: \"åpne\""];
+    let repeated = exchange(&json!({
+        "id": 63, "op": "predict_batch", "states": [state, state],
+        "questions": [{"type":"choice", "id":"mål", "instructions":"Which?",
+            "options":[[labels[0],"billing"],[labels[1],"login"]]}]
+    }));
+    assert_eq!(repeated["id"], 63);
+    assert_eq!(repeated["rows"].as_array().unwrap().len(), 2);
+    for row in repeated["rows"].as_array().unwrap() {
+        let answer = &row["answers"]["mål"];
+        assert!(labels.contains(&answer["choice"].as_str().unwrap()));
+        for label in labels {
+            assert!(answer["probabilities"][label].is_number());
+        }
+    }
     let short = exchange(&json!({"id":11,"op":"predict_long","state":state,"questions":questions}));
     for (key, answer) in short["answers"].as_object().unwrap() {
         assert_eq!(answer.get("window"), Some(&Value::Null));
@@ -104,6 +193,11 @@ fn check_predictions(exchange: &mut impl FnMut(&Value) -> Value) {
         ),
         (
             json!({"id":13,"op":"predict","questions":questions,"state":state,"cache":true}),
+            "invalid_request",
+        ),
+        (
+            json!({"id":13,"op":"predict","state":state,
+                "questions":[["score","priority","Priority?",["low","high"]]]}),
             "invalid_request",
         ),
     ] {
@@ -151,8 +245,8 @@ fn typed_requests_share_a_session_with_selection() {
             serde_json::from_str(&line).unwrap()
         };
         assert_eq!(receive(), json!({"version":1,"ready":true}));
-        let mut exchange = |request: &Value| {
-            writeln!(input, "{request}").unwrap();
+        let mut send = |line: &str| {
+            writeln!(input, "{line}").unwrap();
             input.flush().unwrap();
             receive()
         };
@@ -167,10 +261,28 @@ fn typed_requests_share_a_session_with_selection() {
             ],
             "cache":true
         });
-        let first = exchange(&select);
+        let first = send(&select.to_string());
         assert_eq!(first["id"], 1);
         assert_eq!(first["choice"], "payment");
         assert_eq!(first["cached"], false);
+
+        // Invalid clear frames must leave the selection available for the
+        // cache-hit check below. Raw strings retain duplicate field names.
+        for (line, id) in [
+            (r#"{"id":18,"op":"select","op":"clear"}"#, 18),
+            (r#"{"op":"clear","id":19,"id":19}"#, 19),
+            (r#"{"id":13,"op":"clear","id":41}"#, 0),
+            (r#"{"id":20,"op":"clear","extra":null}"#, 20),
+            (r#"{"id":21,"op":"clear"}{"id":22,"op":"clear"}"#, 0),
+            (r#"{"id":23,"op":"clear""#, 0),
+            (
+                r#"{"id":24,"op":"decide","state":"x","schema":{"properties":{"team":{"enum":["a"],"enum":["b"]}}}}"#,
+                24,
+            ),
+        ] {
+            assert_eq!(send(line), json!({"id":id,"error":"invalid_request"}));
+        }
+        let mut exchange = |request: &Value| send(&request.to_string());
 
         let mut typed = json!({
             "id":2,"op":"decide",
@@ -253,12 +365,15 @@ fn typed_requests_share_a_session_with_selection() {
         if multilingual.is_some() {
             let routed = exchange(&json!({
                 "id":17, "op":"predict_batch",
-                "states":["Les siste e-post", "Set a 10 min timer", "Send til Johan"],
+                "states":["Les siste e-post", "Set a 10 min timer", "Send til Johan",
+                    "Open my chat with Bjørn", "Bytt til neste fane"],
                 "questions":[{"id":"urgent","type":"noul","instructions":"Is it urgent?"}]
             }));
             assert_eq!(routed["rows"][0]["model"], "multilingual");
             assert_eq!(routed["rows"][1]["model"], "english");
             assert_eq!(routed["rows"][2]["model"], "multilingual");
+            assert_eq!(routed["rows"][3]["model"], "english");
+            assert_eq!(routed["rows"][4]["model"], "multilingual");
         }
         assert_eq!(
             exchange(&json!({"id":7,"op":"clear"})),

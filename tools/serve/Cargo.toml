@@ -10,6 +10,5 @@ publish = false
 subtle = "2"
 ctrlc = { version = "3", features = ["termination"] }
 httparse = "1"
-serde = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
 veya-worker-io = { path = "../worker-io" }

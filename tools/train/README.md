@@ -78,6 +78,8 @@ settings and starts counting from the checkpoint's saved epoch.
 Use one JSON object per line. See the [training file](examples/train.jsonl)
 and [validation file](examples/heldout.jsonl). Each row supplies a state,
 a catalog of questions and the expected answer for each supervised question.
+If a question includes an `id`, it must match its key in `questions`.
+Only Boolean (`noul`) questions accept `if_false` and `if_true`.
 
 The head trainer and full encoder trainer reject a row when the state would
 lose tokens after the question is encoded. This applies to both training and
@@ -94,6 +96,9 @@ A distribution in `gold.<id>.probabilities` can provide soft labels.
 Omitted outcomes get zero weight. Weights must be finite and nonnegative
 with a positive sum. They are normalized before training. For a Boolean
 question, `{"true":1}` and `{"false":0,"true":1}` give the same target.
+Each probability key must identify exactly one outcome. For example, the
+choice labels `true` and `"true"` share the JSON key `"true"`. Use distinct
+labels or supply typed observations in `teacher_answers` for that case.
 
 For a Boolean question, use `labels` for the two names shown to the model
 and `criteria` for descriptions. You can send the same named question to

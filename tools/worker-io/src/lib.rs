@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod mapping;
+pub mod wire;
 
 use serde_json::Value;
 use std::ffi::OsString;
@@ -24,12 +25,43 @@ fn invalid_frame() -> io::Error {
 fn read_frame(reader: &mut impl BufRead) -> io::Result<Value> {
     let mut bytes = Vec::new();
     reader
-        .take(MAX_FRAME as u64 + 1)
+        .take(MAX_FRAME as u64 + 2)
         .read_until(b'\n', &mut bytes)?;
     if bytes.pop() != Some(b'\n') {
         return Err(invalid_frame());
     }
-    serde_json::from_slice(&bytes).map_err(|_| invalid_frame())
+    if bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    if bytes.len() > MAX_FRAME {
+        return Err(invalid_frame());
+    }
+    wire::parse(&bytes).map_err(|_| invalid_frame())
+}
+
+fn valid_handshake(frame: &Value) -> bool {
+    frame.as_object().is_some_and(|fields| fields.len() == 2)
+        && frame["ready"] == true
+        && frame["version"].as_u64() == Some(1)
+}
+
+fn response_body(mut frame: Value, id: u64) -> io::Result<Value> {
+    let fields = frame.as_object_mut().ok_or_else(invalid_frame)?;
+    if fields.remove("id").and_then(|value| value.as_u64()) != Some(id)
+        || fields.is_empty()
+        || fields.contains_key("ready")
+        || fields.contains_key("version")
+    {
+        return Err(invalid_frame());
+    }
+    // A valid request error is reusable. Never expose a mixed success/error
+    // frame to front ends that interpret a missing string code as success.
+    if let Some(error) = fields.get("error")
+        && (fields.len() != 1 || error.as_str().is_none_or(|code| code.trim().is_empty()))
+    {
+        return Err(invalid_frame());
+    }
+    Ok(frame)
 }
 
 // Some characters take six bytes on the wire. Bound the serialized frame as
@@ -58,30 +90,49 @@ fn encode(request: &Value) -> io::Result<Vec<u8>> {
     Ok(frame.0)
 }
 
+#[derive(Clone, Copy)]
+struct Budget {
+    start: Instant,
+    timeout: Duration,
+}
+
+impl Budget {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            start: Instant::now(),
+            timeout,
+        }
+    }
+
+    fn remaining(self, shutdown: Option<&AtomicBool>) -> io::Result<Duration> {
+        if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let left = self.timeout.saturating_sub(self.start.elapsed());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(left)
+    }
+}
+
 fn wait_for_reply(
     inbox: &Receiver<Value>,
-    timeout: Duration,
+    budget: Budget,
     shutdown: Option<&AtomicBool>,
 ) -> io::Result<Value> {
-    let start = Instant::now();
     loop {
-        if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "stopping worker",
-            ));
-        }
-        let left = timeout.saturating_sub(start.elapsed());
-        if left.is_zero() {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "worker timed out"));
-        }
+        let left = budget.remaining(shutdown)?;
         let wait = if shutdown.is_some() {
             left.min(Duration::from_millis(100))
         } else {
             left
         };
         match inbox.recv_timeout(wait) {
-            Ok(reply) => return Ok(reply),
+            Ok(reply) => {
+                budget.remaining(shutdown)?;
+                return Ok(reply);
+            }
             Err(RecvTimeoutError::Disconnected) => return Err(invalid_frame()),
             Err(RecvTimeoutError::Timeout) => (),
         }
@@ -146,12 +197,8 @@ impl Worker {
         timeout: Duration,
         shutdown: Option<Arc<AtomicBool>>,
     ) -> io::Result<Self> {
-        if shutdown
-            .as_deref()
-            .is_some_and(|s| s.load(Ordering::Acquire))
-        {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
+        let budget = Budget::new(timeout);
+        budget.remaining(shutdown.as_deref())?;
         if !exe.is_absolute() || !exe.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -170,6 +217,7 @@ impl Worker {
         }
         let (tx, rx) = mpsc::sync_channel(1);
         let (reply, inbox) = mpsc::sync_channel(1);
+        budget.remaining(shutdown.as_deref())?;
         let child = Command::new(exe)
             .args(args)
             .env_remove("VEYA_API_KEY")
@@ -189,8 +237,8 @@ impl Worker {
         std::thread::Builder::new()
             .name("veya-worker-io".into())
             .spawn(move || pump(input, output, rx, reply))?;
-        let ready = worker.receive(timeout)?;
-        if ready["version"] != 1 || ready["ready"] != true {
+        let ready = worker.receive(budget)?;
+        if !valid_handshake(&ready) {
             return Err(invalid_frame());
         }
         Ok(worker)
@@ -203,8 +251,8 @@ impl Worker {
         }
     }
 
-    fn receive(&mut self, timeout: Duration) -> io::Result<Value> {
-        wait_for_reply(&self.responses, timeout, self.shutdown.as_deref())
+    fn receive(&mut self, budget: Budget) -> io::Result<Value> {
+        wait_for_reply(&self.responses, budget, self.shutdown.as_deref())
             .inspect_err(|_| self.stop())
     }
 
@@ -217,24 +265,20 @@ impl Worker {
     }
 
     pub fn call_timeout(&mut self, mut request: Value, timeout: Duration) -> io::Result<Value> {
-        if timeout.is_zero() {
-            self.stop();
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        if self
-            .shutdown
-            .as_deref()
-            .is_some_and(|s| s.load(Ordering::Acquire))
-        {
-            self.stop();
-            return Err(io::ErrorKind::Interrupted.into());
-        }
+        let budget = Budget::new(timeout);
+        budget
+            .remaining(self.shutdown.as_deref())
+            .inspect_err(|_| self.stop())?;
         let id = self.next_id;
         let object = request.as_object_mut().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "expected worker request")
         })?;
         object.insert("id".into(), Value::from(id));
         let bytes = encode(&request)?;
+        // Encoding and queueing share the caller's budget with inference.
+        budget
+            .remaining(self.shutdown.as_deref())
+            .inspect_err(|_| self.stop())?;
         if !self
             .requests
             .as_ref()
@@ -246,15 +290,7 @@ impl Worker {
                 "worker unavailable",
             ));
         }
-        let mut response = self.receive(timeout)?;
-        if response["id"].as_u64() != Some(id) {
-            self.stop();
-            return Err(invalid_frame());
-        }
-        response
-            .as_object_mut()
-            .ok_or_else(invalid_frame)?
-            .remove("id");
+        let response = response_body(self.receive(budget)?, id).inspect_err(|_| self.stop())?;
         self.next_id = if id == MAX_ID { 1 } else { id + 1 };
         Ok(response)
     }
@@ -274,12 +310,70 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_worker_replies_are_not_correlated() {
+        for frame in [
+            r#"{"id":1,"\u0069d":2}"#,
+            r#"{"id":1,"fields":{"urgent":false,"urgent":true}}"#,
+        ] {
+            let line = format!("{frame}\n");
+            let err = read_frame(&mut line.as_bytes()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
     fn strict_maximum_and_newline() {
-        let mut bytes = vec![b' '; MAX_FRAME - 2];
-        bytes.extend(b"{}\n");
-        assert!(read_frame(&mut bytes.as_slice()).is_ok());
-        bytes.insert(0, b' ');
-        assert!(read_frame(&mut bytes.as_slice()).is_err());
+        for ending in ["\n", "\r\n"] {
+            let mut bytes = vec![b' '; MAX_FRAME - 2];
+            bytes.extend(b"{}");
+            bytes.extend(ending.as_bytes());
+            assert!(read_frame(&mut bytes.as_slice()).is_ok());
+            bytes.insert(0, b' ');
+            assert!(read_frame(&mut bytes.as_slice()).is_err());
+        }
+        assert!(read_frame(&mut &b"{}\r"[..]).is_err());
+    }
+
+    #[test]
+    fn startup_requires_only_the_v1_handshake() {
+        use serde_json::json;
+        assert!(valid_handshake(&json!({"version":1,"ready":true})));
+        for frame in [
+            json!({"ready":true,"version":2}),
+            json!({"ready":false,"version":1}),
+            json!({"ready":true,"version":1,"id":1}),
+            json!({"ready":true,"version":1,"error":"invalid_request"}),
+        ] {
+            assert!(!valid_handshake(&frame));
+        }
+    }
+
+    #[test]
+    fn request_errors_and_success_replies_are_mutually_exclusive() {
+        use serde_json::json;
+        for frame in [
+            json!({"id":7}),
+            json!({"id":8,"cleared":true}),
+            json!({"id":7,"ready":true,"version":1}),
+            json!({"id":7,"error":"invalid_request","cleared":true}),
+            json!({"id":7,"error":false}),
+            json!({"id":7,"error":null}),
+            json!({"id":7,"error":" "}),
+        ] {
+            assert_eq!(
+                response_body(frame, 7).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        for expected in [
+            json!({"error":"invalid_request"}),
+            json!({"cleared":true}),
+            json!({"model":"english","fields":{"error":null,"version":1}}),
+        ] {
+            let mut frame = expected.clone();
+            frame["id"] = json!(7);
+            assert_eq!(response_body(frame, 7).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -302,9 +396,30 @@ mod tests {
     fn pending_reply_can_be_interrupted_without_waiting_for_timeout() {
         let (_tx, rx) = mpsc::sync_channel(1);
         let stop = AtomicBool::new(true);
-        let err = wait_for_reply(&rx, TIMEOUT, Some(&stop)).unwrap_err();
+        let err = wait_for_reply(&rx, Budget::new(TIMEOUT), Some(&stop)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
-        let err = wait_for_reply(&rx, Duration::ZERO, None).unwrap_err();
+        let err = wait_for_reply(&rx, Budget::new(Duration::ZERO), None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn startup_and_encoding_do_not_reset_the_reply_deadline() {
+        let result = Worker::spawn_interruptible(
+            Path::new("not-a-process"),
+            &[],
+            Duration::ZERO,
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(Value::from(42)).unwrap();
+        let spent = Budget {
+            start: Instant::now() - Duration::from_secs(2),
+            timeout: Duration::from_secs(1),
+        };
+        let err = wait_for_reply(&rx, spent, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(rx.try_recv().unwrap(), 42);
     }
 }

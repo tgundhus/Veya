@@ -140,7 +140,16 @@ fn validate(result: &Prediction, questions: &QuestionSet) -> Result<(), Error> {
         return Err(Error::Truncated);
     }
     for (id, question) in questions.iter() {
-        if !result.get(id).is_some_and(|a| valid_answer(question, a)) {
+        let answer = result.get(id).ok_or(Error::InvalidOutput)?;
+        if !valid_answer(question, answer) {
+            return Err(Error::InvalidOutput);
+        }
+        // A cached or single-pass document cannot cite a previous scan.
+        if let Some(window) = answer.window()
+            && !result.scan_usage().is_some_and(|scan| {
+                scan.windows > 1 && window.count == scan.windows && window.index < scan.windows
+            })
+        {
             return Err(Error::InvalidOutput);
         }
     }
@@ -192,6 +201,21 @@ fn validate_gates(result: &Prediction, gate: Option<&MinConfidence>) -> Result<(
     Ok(())
 }
 
+fn checked_scan_count(rows: &[Prediction], questions: &QuestionSet) -> Result<usize, Error> {
+    if rows.is_empty() {
+        return Err(Error::InvalidOutput);
+    }
+    // The aggregate keeps the winning answers and combines any available
+    // usage. Missing diagnostics or stale gates on another row disappear.
+    if rows.len() > 1 {
+        for row in rows {
+            validate(row, questions)?;
+            validate_gates(row, None)?;
+        }
+    }
+    Ok(rows.len())
+}
+
 fn project(
     result: &Prediction,
     schema: &Value,
@@ -223,6 +247,13 @@ impl Engine {
         questions: &QuestionSet,
         options: &PredictOptions,
     ) -> Result<Prediction, Error> {
+        // Without substitution hooks the engine consumes the owned state
+        // directly. Its borrowed batch API would first copy the whole value.
+        if options.hooks.is_empty() {
+            let row = self.0.predict_with_options(state, questions, options)?;
+            validate(&row, questions)?;
+            return Ok(row);
+        }
         // Laya's single-state API keeps only the first post-hook row.
         // Check the complete response before associating it with this state.
         self.validated_batch(&[state], questions, &single_batch_options(options))?
@@ -241,6 +272,11 @@ impl Engine {
             return Err(Error::InvalidOutput);
         }
         for result in &results {
+            // Even a well-formed document aggregate cannot identify a source
+            // window for a call that never scanned this state.
+            if result.scan_usage().is_some() {
+                return Err(Error::InvalidOutput);
+            }
             validate(result, questions)?;
         }
         Ok(results)
@@ -252,14 +288,16 @@ impl Engine {
         questions: &QuestionSet,
         options: &PredictOptions,
     ) -> impl Iterator<Item = Result<Prediction, Error>> {
-        let states = std::iter::repeat_n(state, questions.len());
-        questions
-            .iter()
-            .zip(states)
-            .map(move |((id, question), state)| {
-                let single = QuestionSet::new().with(id, question.clone())?;
-                self.validated_row(state, &single, options)
-            })
+        // Laya gives each hook its own copy of the borrowed batch. Reuse
+        // the pristine input and call options across isolated questions.
+        let states = [state];
+        let batch = single_batch_options(options);
+        questions.iter().map(move |(id, question)| {
+            let single = QuestionSet::new().with(id, question.clone())?;
+            self.validated_batch(&states, &single, &batch)?
+                .pop()
+                .ok_or(Error::InvalidOutput)
+        })
     }
 
     /// Return one typed answer per question in declaration order.
@@ -335,7 +373,37 @@ impl Engine {
         questions: &QuestionSet,
         options: &LongOptions,
     ) -> Result<Prediction, Error> {
-        let result = self.0.predict_long(state, questions, options)?;
+        let result = if options.hooks.is_empty() {
+            self.0.predict_long(state, questions, options)?
+        } else {
+            // For a single window Laya keeps only the first row after end
+            // hooks. Observe the count before that projection so an unrelated
+            // cached row cannot silently displace the document's prediction.
+            let rows = std::sync::Arc::new(std::sync::OnceLock::new());
+            let observed = rows.clone();
+            let mut checked = options.clone();
+            checked.hooks = checked.hooks.on_predict_end(move |ctx| {
+                if ctx.error.is_none() {
+                    let results = ctx.results.as_deref().unwrap_or_default();
+                    let _ = observed.set(checked_scan_count(results, &ctx.questions));
+                }
+                Ok(())
+            });
+            let output = self.0.predict_long(state, questions, &checked);
+            let count = match rows.get() {
+                Some(Ok(count)) => *count,
+                Some(Err(Error::Truncated)) => return Err(Error::Truncated),
+                Some(Err(_)) => return Err(Error::InvalidOutput),
+                None => 0,
+            };
+            let result = output?;
+            // A cached document has one answer and zero scanned windows.
+            let scan = result.scan_usage().ok_or(Error::InvalidOutput)?;
+            if count != scan.windows.max(1) {
+                return Err(Error::InvalidOutput);
+            }
+            result
+        };
         validate(&result, questions)?;
         validate_gates(&result, None)?;
         Ok(result)
@@ -375,11 +443,17 @@ impl Engine {
         options: &PredictOptions,
     ) -> Result<Map<String, Value>, Error> {
         let questions = questions_from_json_schema(schema)?;
-        let mut fields = Map::new();
+        // answers_to_json parses the entire schema on each call. Combine
+        // only the validated answers for projection, never for inference.
+        let mut answers = std::collections::HashMap::with_capacity(questions.len());
         for row in self.independent_rows(state.into(), &questions, options) {
-            fields.extend(project(&row?, schema, options.min_confidence.as_ref())?);
+            let row = row?;
+            let (id, answer) = row.iter().next().ok_or(Error::InvalidOutput)?;
+            answers.insert(id.to_owned(), answer.clone());
         }
-        Ok(fields)
+        let ids = questions.ids().map(str::to_owned).collect();
+        let combined = Prediction::new("", ids, answers, laya::Usage::default());
+        project(&combined, schema, options.min_confidence.as_ref())
     }
 
     /// Apply the same schema and confidence gate to a batch, preserving state order.

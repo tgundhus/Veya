@@ -21,6 +21,26 @@ fn malformed_records_are_refused() {
 }
 
 #[test]
+fn noul_requires_two_unpadded_options_in_both_formats() {
+    for record in [
+        json!(["noul", [1], [1]]),
+        json!([2, [1, 0, -1], [1, 0, 0]]),
+        json!({"qtype":2,"logits":[1,0],"target":[1,0],"k":1}),
+        json!({"qtype":"noul","logits":[1,0,0],"target":[1,0,0],"k":3}),
+    ] {
+        assert!(Row::parse(&record).is_none(), "{record}");
+    }
+    for record in [
+        json!([2, [1, 0, -1], [1, 0, 0], 2]),
+        json!({"qtype":"noul","logits":[1,0,0],"target":[1,0,0],"k":2}),
+    ] {
+        let row = Row::parse(&record).unwrap();
+        assert_eq!(row.bucket, "noul:2");
+        assert_eq!(row.logits.len(), 2);
+    }
+}
+
+#[test]
 fn rejects_invalid_temperatures_before_a_refit() {
     for bad in [
         json!(0),
@@ -90,6 +110,49 @@ fn floors_buckets_and_preserves_unrelated_types() {
     c.apply(&mut config);
     assert_eq!(config["meta"], 42);
     assert_eq!(config["temperature_by_options"]["choice:3-5"], MIN_T);
+}
+
+#[test]
+fn flat_rows_cannot_replace_a_type_or_its_existing_overrides() {
+    let mut config = json!({
+        "temperature":[2.5, 2, 1], "temperature_by_options":{"choice:2":1.4}, "meta":42
+    });
+    let mut c = Temperatures::from_config(&config).unwrap();
+    let mut data = rows(json!(["choice", [1], [1]]), MIN_TYPE);
+    data.extend(rows(json!([0, [3, 3, 9], [1, 0, 0], 2]), 1));
+    let flat = c.refit(&data);
+    assert_eq!(flat["fitted_types"], json!([]));
+    assert_eq!(flat["n_informative_by_bucket"]["choice:2"], 0);
+
+    data.extend(rows(json!([0, [2, 0], [1, 0]]), MIN_TYPE - 1));
+    data.extend(rows(json!([1, [3, 2], [0, 1]]), MIN_TYPE));
+    let fit = c.refit(&data);
+    assert_eq!(fit["fitted_types"], json!(["score"]));
+    assert_eq!(fit["n"], data.len());
+    assert_eq!(fit["n_by_bucket"]["choice:2"], MIN_TYPE * 2);
+    assert_eq!(fit["n_informative"], MIN_TYPE * 2 - 1);
+    assert_eq!(fit["n_informative_by_bucket"]["choice:2"], MIN_TYPE - 1);
+    assert_eq!(c.evaluate(&data)["n"], data.len());
+    c.apply(&mut config);
+    assert_eq!(config["temperature"], json!([2.5, MAX_T, 1.0]));
+    assert_eq!(config["temperature_by_options"]["choice:2"], 1.4);
+    assert_eq!(config["meta"], 42);
+}
+
+#[test]
+fn bucket_floor_counts_only_informative_rows() {
+    let mut c = Temperatures::from_config(&json!({})).unwrap();
+    let record = json!([0, [2, 0], [1, 0]]);
+    let mut data = rows(record.clone(), MIN_BUCKET - 1);
+    data.push(Row::parse(&json!([0, [2, 2], [0, 1]])).unwrap());
+    let fit = c.refit(&data);
+    assert_eq!(fit["n_by_bucket"]["choice:2"], MIN_BUCKET);
+    assert_eq!(fit["n_informative_by_bucket"]["choice:2"], MIN_BUCKET - 1);
+    assert_eq!(c.by_type[0], MIN_T);
+    assert!(c.by_bucket.is_empty());
+    data.push(Row::parse(&record).unwrap());
+    c.refit(&data);
+    assert_eq!(c.by_bucket["choice:2"], MIN_T);
 }
 
 #[test]

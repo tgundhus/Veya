@@ -81,7 +81,7 @@ fn accepts_windows_files_and_preserves_private_data() {
     );
     let duplicate = br#"{"state":"x","state":"y","instructions":"","options":[["a","b"]]}"#;
     let prepared = request(duplicate.as_slice(), "select").unwrap();
-    assert!(serde_json::from_slice::<super::super::Request>(&prepared).is_err());
+    assert!(super::super::decode(&prepared).is_err());
 }
 
 #[test]
@@ -120,6 +120,24 @@ fn bound_includes_operation_id_and_utf8_bytes() {
     );
     assert!(request(frame.replace('ø', "øx").as_bytes(), "predict").is_err());
     assert!(request(io::repeat(b' '), "predict").is_err());
+}
+
+#[test]
+fn leading_whitespace_counts_after_inserting_defaults() {
+    for body in [
+        r#"{"state":"x"}"#,
+        r#"{"state":"x","id":2}"#,
+        r#"{"state":"x","op":"predict"}"#,
+    ] {
+        let overhead = request(body.as_bytes(), "predict").unwrap().len();
+        let padding = " ".repeat(MAX_LINE - overhead);
+        let exact = format!("\u{feff}{padding}{body}\r\n");
+        let encoded = request(exact.as_bytes(), "predict").unwrap();
+        assert_eq!(encoded.len(), MAX_LINE);
+        assert!(encoded.starts_with(padding.as_bytes()));
+        let excess = format!("\u{feff}{padding}\t{body}\r\n");
+        assert!(request(excess.as_bytes(), "predict").is_err());
+    }
 }
 
 #[test]
