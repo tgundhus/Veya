@@ -105,28 +105,49 @@ pub(crate) fn check_catalog(
     }
     let candidates = options.iter().copied().chain(fallback);
     let mut labels = HashSet::with_capacity(options.len() + usize::from(fallback.is_some()));
-    let mut check_text = false;
-    for (label, _) in candidates.clone() {
+    let mut ambiguous = Vec::new();
+    for (label, description) in candidates.clone() {
         if label.trim().is_empty() || !labels.insert(label) {
             return Err(Error::InvalidChoice(
                 "labels must be nonblank, unique and distinct from the fallback",
             ));
         }
-        check_text = check_text || needs_render_check(label);
+        if needs_render_check(label) {
+            ambiguous.push((label, description));
+        }
     }
-    // Laya renders a described option as "label: description". Different labels
-    // can render identically across groups where per-question checks cannot see
-    // the collision. Simple labels are unambiguous and need no string copies.
-    if check_text {
-        check_option_texts(candidates.map(|(label, description)| {
-            if description.is_empty() {
-                label.to_owned()
-            } else {
-                format!("{label}: {description}")
-            }
-        }))?;
+    if ambiguous.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let render = |(label, description): (&str, &str)| {
+        if description.is_empty() {
+            label.to_owned()
+        } else {
+            format!("{label}: {description}")
+        }
+    };
+    // In "label: description", a simple label survives NFC unchanged up to
+    // the first separator. Each ambiguous label can therefore match at most
+    // one simple label. Skip narrowing when that could include every option.
+    if ambiguous.len() >= labels.len().div_ceil(2) {
+        drop(ambiguous);
+        drop(labels);
+        return check_option_texts(candidates.map(render));
+    }
+    let mut peers = HashSet::new();
+    for &(label, _) in &ambiguous {
+        let prefix = label.split_once(": ").map_or(label, |(first, _)| first);
+        let prefix = prefix.nfc().collect::<String>();
+        if let Some(&peer) = labels.get(prefix.as_str())
+            && !needs_render_check(peer)
+        {
+            peers.insert(peer);
+        }
+    }
+    if !peers.is_empty() {
+        ambiguous.extend(candidates.filter(|(label, _)| peers.contains(*label)));
+    }
+    check_option_texts(ambiguous.into_iter().map(render))
 }
 
 impl ChoicePolicy {
