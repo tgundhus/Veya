@@ -256,6 +256,51 @@ fn rendered_collisions_are_rejected_before_grouping() {
 }
 
 #[test]
+fn catalog_checks_match_full_nfc_rendering() {
+    let entries = [
+        ("Å", ""),
+        ("A\u{30a}", ""),
+        ("\u{212b}", "x"),
+        ("Å", "x"),
+        ("Å: x", ""),
+        ("A\u{30a}: x", "y"),
+        ("Å", "x: y"),
+        ("Å: x: y", ""),
+        ("a", "\u{301}"),
+        ("a: \u{301}", ""),
+        ("x\u{301}", "z"),
+        ("x\u{301}: z", ""),
+        ("x:", " "),
+        ("x::  ", ""),
+    ];
+    let render = |(label, description): (&str, &str)| {
+        if description.is_empty() {
+            label.nfc().collect::<String>()
+        } else {
+            format!("{label}: {description}").nfc().collect()
+        }
+    };
+    for a in entries {
+        for b in entries {
+            let distinct = a.0 != b.0 && render(a) != render(b);
+            let sparse = [("first", ""), a, ("middle", ""), ("last", "")];
+            assert_eq!(
+                check_catalog(&[a, b], None).is_ok(),
+                distinct,
+                "{a:?} {b:?}"
+            );
+            assert_eq!(
+                check_catalog(&sparse, Some(b)).is_ok(),
+                distinct,
+                "{a:?} {b:?}"
+            );
+        }
+    }
+    let shared = [("a", "x"), ("a: y", ""), ("a: z", ""), ("b", ""), ("c", "")];
+    assert!(check_catalog(&shared, None).is_ok());
+}
+
+#[test]
 fn one_pass_can_preserve_caller_order() {
     let p = catalog(&ChoicePolicy {
         canonical_order: false,
