@@ -186,6 +186,27 @@ fn batch_caps_work_and_defaults_to_per_state_quantization() {
 }
 
 #[test]
+fn only_independent_batches_reuse_exact_matches() {
+    let group = |size| {
+        let options = BatchOptions::new().batch_size(size);
+        let mut group = BatchGroup::default();
+        for (index, state) in [(1, "Å"), (3, "A\u{30a}"), (4, "Å "), (5, "Å"), (7, "Å")] {
+            group.push(index, state.into(), &options);
+        }
+        group
+    };
+    let independent = group(1);
+    assert_eq!(independent.inputs, ["Å", "A\u{30a}", "Å "]);
+    assert_eq!(independent.indices, [1, 3, 4]);
+    assert_eq!(independent.copies, [(5, 1), (7, 1)]);
+
+    let grouped = group(2);
+    assert_eq!(grouped.inputs, ["Å", "A\u{30a}", "Å ", "Å", "Å"]);
+    assert_eq!(grouped.indices, [1, 3, 4, 5, 7]);
+    assert!(grouped.copies.is_empty());
+}
+
+#[test]
 fn scans_require_covering_windows_and_a_bounded_batch() {
     let request = json!({"id":1,"op":"predict_long","state":"x","questions":[field("q")]});
     assert!(parse(&request).is_ok());

@@ -134,6 +134,10 @@ total. Each state routes independently. The reply contains `id` and `rows`.
 Each row has `model`, `input_tokens` and `answers` as above, in the original
 state order. One invalid or truncated result fails the entire call.
 
+With `batch_size` set to 1, the worker scores byte-identical state strings
+once per request and returns a row for each occurrence. This assumes a
+deterministic tokenizer and model.
+
 Both batch and long prediction support `batch_size` from 1 to 16. The default
 of 1 separates states or windows. With dynamic INT8, questions for the same
 state or window still share activation ranges. Changing the question set or

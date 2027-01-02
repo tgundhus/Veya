@@ -133,12 +133,14 @@ fn check_predictions(exchange: &mut impl FnMut(&Value) -> Value) {
     }
     single.as_object_mut().unwrap().remove("id");
     let batch = exchange(&json!({
-        "id":10,"op":"predict_batch","states":["I was charged twice.",state],
+        "id":10,"op":"predict_batch","states":["I was charged twice.",state,"I was charged twice.",state],
         "questions":questions,"min_confidence":1
     }));
     assert_eq!(batch["id"], 10);
     assert_eq!(batch["rows"][0]["answers"]["team"]["choice"], "payment");
     assert_eq!(batch["rows"][1], single);
+    assert_eq!(batch["rows"][2], batch["rows"][0]);
+    assert_eq!(batch["rows"][3], single);
     let labels = ["betale nå", "konto: \"åpne\""];
     let repeated = exchange(&json!({
         "id": 63, "op": "predict_batch", "states": [state, state],
@@ -184,7 +186,7 @@ fn check_predictions(exchange: &mut impl FnMut(&Value) -> Value) {
             "truncated",
         ),
         (
-            json!({"id":13,"op":"predict_batch","questions":questions,"states":[state,"billing ".repeat(550)]}),
+            json!({"id":13,"op":"predict_batch","questions":questions,"states":[state,state,"billing ".repeat(550)]}),
             "truncated",
         ),
         (
@@ -366,7 +368,8 @@ fn typed_requests_share_a_session_with_selection() {
             let routed = exchange(&json!({
                 "id":17, "op":"predict_batch",
                 "states":["Les siste e-post", "Set a 10 min timer", "Send til Johan",
-                    "Open my chat with Bjørn", "Bytt til neste fane"],
+                    "Open my chat with Bjørn", "Bytt til neste fane",
+                    "Set a 10 min timer", "Les siste e-post"],
                 "questions":[{"id":"urgent","type":"noul","instructions":"Is it urgent?"}]
             }));
             assert_eq!(routed["rows"][0]["model"], "multilingual");
@@ -374,6 +377,8 @@ fn typed_requests_share_a_session_with_selection() {
             assert_eq!(routed["rows"][2]["model"], "multilingual");
             assert_eq!(routed["rows"][3]["model"], "english");
             assert_eq!(routed["rows"][4]["model"], "multilingual");
+            assert_eq!(routed["rows"][5], routed["rows"][1]);
+            assert_eq!(routed["rows"][6], routed["rows"][0]);
         }
         assert_eq!(
             exchange(&json!({"id":7,"op":"clear"})),

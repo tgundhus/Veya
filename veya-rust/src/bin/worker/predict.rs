@@ -289,6 +289,29 @@ fn row(model: &str, result: &Prediction, scan: bool) -> Value {
     row
 }
 
+#[derive(Default)]
+struct BatchGroup {
+    indices: Vec<usize>,
+    inputs: Vec<Value>,
+    copies: Vec<(usize, usize)>,
+}
+
+impl BatchGroup {
+    fn push(&mut self, index: usize, state: String, options: &BatchOptions) {
+        // Each group shares a model, question set and gate, with no hooks.
+        // Removing a state from a larger INT8 batch could change other scores.
+        let input = Value::String(state);
+        if options.batch_size == Some(1)
+            && let Some(slot) = self.inputs.iter().position(|other| *other == input)
+        {
+            self.copies.push((index, self.indices[slot]));
+        } else {
+            self.indices.push(index);
+            self.inputs.push(input);
+        }
+    }
+}
+
 pub(super) fn run(session: &Session, frame: Frame) -> Result<Value, &'static str> {
     let Plan {
         id,
@@ -307,28 +330,30 @@ pub(super) fn run(session: &Session, frame: Frame) -> Result<Value, &'static str
         }
         Job::Batch(states, options) => {
             let mut rows = vec![Value::Null; states.len()];
-            let (mut english, mut multilingual) = (Vec::new(), Vec::new());
+            let (mut english, mut multilingual) = (BatchGroup::default(), BatchGroup::default());
             for (index, state) in states.into_iter().enumerate() {
                 let group = match models.model(&state, &language).0 {
                     "english" => &mut english,
                     _ => &mut multilingual,
                 };
-                group.push((index, Value::String(state)));
+                group.push(index, state, &options);
             }
             for (model, engine, group) in [
                 ("english", Some(&models.english), english),
                 ("multilingual", models.multilingual.as_ref(), multilingual),
             ] {
-                if group.is_empty() {
+                if group.inputs.is_empty() {
                     continue;
                 }
-                let (indices, inputs): (Vec<_>, Vec<_>) = group.into_iter().unzip();
                 let results = engine
                     .ok_or("inference_failed")?
-                    .predict_batch(&inputs, &questions, &options)
+                    .predict_batch(&group.inputs, &questions, &options)
                     .map_err(error_code)?;
-                for (index, result) in indices.into_iter().zip(results) {
+                for (index, result) in group.indices.into_iter().zip(results) {
                     rows[index] = row(model, &result, false);
+                }
+                for (index, source) in group.copies {
+                    rows[index] = rows[source].clone();
                 }
             }
             Value::Object(Map::from_iter([("rows".into(), Value::Array(rows))]))
